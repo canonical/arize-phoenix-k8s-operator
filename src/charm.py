@@ -28,14 +28,19 @@ DATABASE_NAME = "phoenix"
 # (when a side doesn't support Juju Secrets) or in a Juju Secret referenced by
 # the `secret-user` field.
 SECRET_USER_FIELD = "secret-user"
-# A layer owned by the charm (distinct from the rock layers) that carries the
-# runtime environment and the readiness check. The layer is replaced wholesale
-# (combine=False) on every update so that environment variables belonging to a
-# departing relation — e.g. PHOENIX_SQL_DATABASE_URL — are not merged into the
-# new plan, while the rock's service definition is preserved via override=merge.
-RUNTIME_LAYER_NAME = "runtime"
+# A layer owned by the charm (named distinctly from the rock's "runtime" layer
+# added by the fastapi-framework extension). The service uses override=replace
+# and the layer is re-applied with combine=True on every update, so the charm
+# takes ownership of the whole environment: variables belonging to a departed
+# relation (e.g. PHOENIX_SQL_DATABASE_URL) are dropped instead of being merged
+# back in. The rock's command/startup and static environment are carried over
+# from the current Pebble plan.
+RUNTIME_LAYER_NAME = "phoenix"
 
 CONFIG_PORT_KEY = "phoenix-port"
+# Fallback command/startup used before the rock's plan is visible (normally the
+# plan is always available when we connect to Pebble).
+DEFAULT_SERVICE_COMMAND = "/bin/python3 -m phoenix.server.main serve"
 
 
 class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
@@ -67,21 +72,28 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
     def _pebble_layer(self, ignore_relation: ops.Relation | None = None) -> ops.pebble.LayerDict:
         """Return the Pebble layer that runs the Phoenix workload.
 
-        The rock already provides the `fastapi` service command (python3 -m
-        phoenix.server.main serve). We merge in the runtime environment and add
-        a readiness check on the Phoenix HTTP port.
+        The layer fully (re)defines the `fastapi` service with ``override:
+        replace``, carrying the rock's command/startup and existing environment
+        over from the current plan, and adding the runtime environment we own.
+        It is re-applied (combine=True) on every config/relation change, so an
+        environment variable that no longer applies (e.g. the database URL for a
+        removed relation) is dropped rather than retained by a merge.
         """
-        environment = {
-            "PHOENIX_PORT": str(self._port()),
-        }
+        current = self.container.get_plan().services.get(SERVICE_NAME)
+        environment = dict(current.environment) if current else {}
+        environment["PHOENIX_PORT"] = str(self._port())
         db_url = self._database_url(ignore_relation=ignore_relation)
         if db_url:
             environment["PHOENIX_SQL_DATABASE_URL"] = db_url
+        else:
+            environment.pop("PHOENIX_SQL_DATABASE_URL", None)
         return {
             "services": {
                 SERVICE_NAME: {
-                    "override": "merge",
+                    "override": "replace",
                     "summary": "Arize Phoenix server",
+                    "command": current.command if current else DEFAULT_SERVICE_COMMAND,
+                    "startup": current.startup if current else "enabled",
                     "environment": environment,
                 }
             },
@@ -108,7 +120,7 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         """Handle pebble-ready event."""
         self.unit.status = ops.MaintenanceStatus("starting Phoenix workload")
         self._reconcile_ports()
-        self.container.add_layer(RUNTIME_LAYER_NAME, self._pebble_layer(), combine=False)
+        self.container.add_layer(RUNTIME_LAYER_NAME, self._pebble_layer(), combine=True)
         self.container.replan()  # Starts the service (startup is enabled in the rock layer).
         self.wait_for_ready()
         version = arize_phoenix.get_version(port=self._port())
@@ -170,7 +182,7 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         self.container.add_layer(
             RUNTIME_LAYER_NAME,
             self._pebble_layer(ignore_relation=ignore_relation),
-            combine=False,
+            combine=True,
         )
         self.container.replan()
 

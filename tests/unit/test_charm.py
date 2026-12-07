@@ -395,3 +395,22 @@ def test_database_relation_broken_removes_environment():
     service = plan.services[SERVICE_NAME]
     assert service.environment["PHOENIX_PORT"] == str(PHOENIX_PORT)
     assert "PHOENIX_SQL_DATABASE_URL" not in service.environment
+
+
+def test_pebble_ready_then_config_changed_reapplies_layer(monkeypatch: pytest.MonkeyPatch):
+    """Re-applying the charm layer on a later event must not collide with the existing one."""
+    # Arrange:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    state_in = testing.State(containers={container_in})
+
+    # Act:
+    state_after_ready = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+    state_after_config = ctx.run(ctx.on.config_changed(), state_after_ready)
+
+    # Assert:
+    container_out = state_after_config.get_container(container_in.name)
+    plan = container_out.plan
+    assert plan.services[SERVICE_NAME].environment["PHOENIX_PORT"] == str(PHOENIX_PORT)
+    assert container_out.service_statuses[SERVICE_NAME] == ops.pebble.ServiceStatus.ACTIVE
