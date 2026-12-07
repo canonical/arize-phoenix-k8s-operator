@@ -123,10 +123,22 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         self.container.add_layer(RUNTIME_LAYER_NAME, self._pebble_layer(), combine=True)
         self.container.replan()  # Starts the service (startup is enabled in the rock layer).
         self.wait_for_ready()
-        version = arize_phoenix.get_version(port=self._port())
-        if version is not None:
-            self.unit.set_workload_version(version)
+        self._set_workload_version()
         self.unit.status = ops.ActiveStatus()
+
+    def _set_workload_version(self) -> None:
+        """Report the Phoenix version Juju exposes as the unit's workload version.
+
+        The version endpoint may not respond for a moment after the workload
+        reports ready, so retry before giving up.
+        """
+        for _ in range(10):
+            version = arize_phoenix.get_version(port=self._port())
+            if version is not None:
+                logger.info("setting workload version to %s", version)
+                self.unit.set_workload_version(version)
+                return
+            time.sleep(1)
 
     def _on_restart_action(self, event: ops.ActionEvent):
         """Handle the restart action."""
