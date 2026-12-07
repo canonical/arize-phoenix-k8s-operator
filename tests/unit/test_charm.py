@@ -62,7 +62,9 @@ def make_container(check_status: ops.pebble.CheckStatus) -> testing.Container:
         CONTAINER_NAME,
         can_connect=True,
         layers={"base": MOCK_LAYER},
-        service_statuses={SERVICE_NAME: ops.pebble.ServiceStatus.INACTIVE},
+        # The service is already running so a subsequent reconcile (e.g. from a
+        # config/database change) finds the workload ready and returns to active.
+        service_statuses={SERVICE_NAME: ops.pebble.ServiceStatus.ACTIVE},
         check_infos={check_in},
     )
 
@@ -414,3 +416,60 @@ def test_pebble_ready_then_config_changed_reapplies_layer(monkeypatch: pytest.Mo
     plan = container_out.plan
     assert plan.services[SERVICE_NAME].environment["PHOENIX_PORT"] == str(PHOENIX_PORT)
     assert container_out.service_statuses[SERVICE_NAME] == ops.pebble.ServiceStatus.ACTIVE
+
+
+def test_database_url_percent_encodes_credentials():
+    """Test that the connection URL percent-encodes username, password and database."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data={
+            "database": "phoenix",
+            "endpoints": "postgresql:5432",
+            "username": "user@x",
+            "password": "p@ss/w:rd",
+        },
+    )
+    state_in = testing.State(containers={container_in}, relations={relation})
+
+    # Act:
+    state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
+
+    # Assert:
+    plan = state_out.get_container(container_in.name).plan
+    assert plan.services[SERVICE_NAME].environment["PHOENIX_SQL_DATABASE_URL"] == (
+        "postgresql://user%40x:p%40ss%2Fw%3Ard@postgresql:5432/phoenix"
+    )
+
+
+def test_secret_changed_refreshes_database_credentials():
+    """Test that rotating the provider secret re-plans with the new credentials."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    secret = testing.Secret(
+        id="secret:postgresql-user",
+        tracked_content={"username": "phoenix-user", "password": "new@password"},
+    )
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data={
+            "database": "phoenix",
+            "endpoints": "postgresql:5432",
+            "secret-user": secret.id,
+        },
+    )
+    state_in = testing.State(containers={container_in}, relations={relation}, secrets={secret})
+
+    # Act:
+    state_out = ctx.run(ctx.on.secret_changed(secret), state_in)
+
+    # Assert:
+    plan = state_out.get_container(container_in.name).plan
+    assert plan.services[SERVICE_NAME].environment["PHOENIX_SQL_DATABASE_URL"] == (
+        "postgresql://phoenix-user:new%40password@postgresql:5432/phoenix"
+    )

@@ -36,8 +36,8 @@ The repository reuses Canonical's `operator-workflows` reusable workflows:
   (to GHCR for pull requests from this repository, or as an action artifact for
   fork pull requests), deploys to Canonical Kubernetes, and runs the integration
   tests (which relate the charm to `postgresql-k8s`).
-- `publish_charm.yaml` — on push to `main`, builds the rock, pushes it to
-  GHCR, and publishes the charm plus the `phoenix-image` OCI resource to
+- `publish_charm.yaml` — after a successful `Integration tests` run on `main`,
+  publishes the charm plus the `phoenix-image` OCI resource built by that run to
   Charmhub. Requires a `CHARMHUB_TOKEN` secret.
 - `promote_charm.yaml` — promote the charm between channels.
 - `auto_update_charm_libs.yaml` — keep Charmhub charm libraries up to date.

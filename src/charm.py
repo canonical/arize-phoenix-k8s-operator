@@ -7,6 +7,7 @@
 import logging
 import time
 from collections.abc import Mapping
+from urllib.parse import quote
 
 import ops
 
@@ -59,17 +60,15 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             self.on[DATABASE_RELATION].relation_changed, self._on_database_changed
         )
         self.framework.observe(
-            self.on[DATABASE_RELATION].relation_departed, self._on_database_departed
-        )
-        self.framework.observe(
             self.on[DATABASE_RELATION].relation_broken, self._on_database_broken
         )
+        self.framework.observe(self.on.secret_changed, self._on_secret_changed)
         self.container = self.unit.get_container(CONTAINER_NAME)
 
     def _port(self) -> int:
         return int(self.config.get(CONFIG_PORT_KEY) or 6006)
 
-    def _pebble_layer(self, ignore_relation: ops.Relation | None = None) -> ops.pebble.LayerDict:
+    def _pebble_layer(self) -> ops.pebble.LayerDict:
         """Return the Pebble layer that runs the Phoenix workload.
 
         The layer fully (re)defines the `fastapi` service with ``override:
@@ -82,7 +81,7 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         current = self.container.get_plan().services.get(SERVICE_NAME)
         environment = dict(current.environment) if current else {}
         environment["PHOENIX_PORT"] = str(self._port())
-        db_url = self._database_url(ignore_relation=ignore_relation)
+        db_url = self._database_url()
         if db_url:
             environment["PHOENIX_SQL_DATABASE_URL"] = db_url
         else:
@@ -154,9 +153,13 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         self.unit.status = ops.ActiveStatus()
 
     def _on_config_changed(self, event: ops.ConfigChangedEvent):
-        """Handle config-changed — the Phoenix HTTP port may have changed."""
-        self._reconcile_ports()
-        self._update_layer()
+        """Handle config-changed — the Phoenix HTTP port may have changed.
+
+        Set maintenance status before re-planning and only go active once the
+        workload is verified ready again, so a failed restart is not reported
+        as active.
+        """
+        self._reconcile()
 
     def _on_database_created(self, event: ops.RelationCreatedEvent) -> None:
         """Handle relation-created — ask (as leader) for the Phoenix database."""
@@ -165,15 +168,25 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
     def _on_database_changed(self, event: ops.RelationChangedEvent) -> None:
         """Handle relation-changed — re-request the database and re-plan the layer."""
         self._request_database(event.relation)
-        self._update_layer()
-
-    def _on_database_departed(self, event: ops.RelationDepartedEvent) -> None:
-        """Handle relation-departed — drop the departing relation's connection data."""
-        self._update_layer(ignore_relation=event.relation)
+        self._reconcile()
 
     def _on_database_broken(self, event: ops.RelationBrokenEvent) -> None:
         """Handle relation-broken — remove the database connection settings."""
-        self._update_layer()
+        self._reconcile()
+
+    def _on_secret_changed(self, event: ops.SecretChangedEvent) -> None:
+        """Handle secret-changed — refresh the DB connection when credentials rotate.
+
+        PostgreSQL may rotate a password in the ``secret-user`` secret without
+        triggering a relation-changed event. Re-plan so Phoenix picks up the new
+        credentials.
+        """
+        for relation in self.model.relations[DATABASE_RELATION]:
+            if relation.app is None:
+                continue
+            if relation.data[relation.app].get(SECRET_USER_FIELD) == event.secret.id:
+                self._reconcile()
+                return
 
     def _request_database(self, relation: ops.Relation) -> None:
         """Request a database by writing its name into the relation databag.
@@ -187,27 +200,40 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             return
         relation.data[self.app]["database"] = DATABASE_NAME
 
-    def _update_layer(self, ignore_relation: ops.Relation | None = None) -> None:
-        """Re-plan the Pebble layer when config or relations change."""
+    def _reconcile(self) -> None:
+        """Re-plan the Pebble layer after config/relation/secret changes.
+
+        Puts the unit in maintenance while the workload restarts and only
+        returns to active once the readiness check passes again.
+        """
         if not self.container.can_connect():
             return
+        self.unit.status = ops.MaintenanceStatus("reconfiguring Phoenix workload")
+        self._reconcile_ports()
         self.container.add_layer(
             RUNTIME_LAYER_NAME,
-            self._pebble_layer(ignore_relation=ignore_relation),
+            self._pebble_layer(),
             combine=True,
         )
         self.container.replan()
+        try:
+            self.wait_for_ready()
+        except RuntimeError:
+            self.unit.status = ops.BlockedStatus(
+                "Phoenix workload failed to become ready after reconfiguration"
+            )
+            return
+        self.unit.status = ops.ActiveStatus()
 
-    def _database_url(self, ignore_relation: ops.Relation | None = None) -> str | None:
+    def _database_url(self) -> str | None:
         """Build a PostgreSQL connection string from the database relation.
 
         Returns None until the provider has published the database name, a
         host:port endpoint and credentials, so partial relation data never
-        produces an unusable URL.
+        produces an unusable URL. Username/password (and the database name) are
+        percent-encoded so special characters cannot break URL parsing.
         """
         for relation in self.model.relations[DATABASE_RELATION]:
-            if ignore_relation is not None and relation.id == ignore_relation.id:
-                continue
             if relation.app is None:
                 continue
             data = relation.data[relation.app]
@@ -219,7 +245,10 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             if not (database and host and port and username and password):
                 logger.info("database relation present but not ready yet")
                 continue
-            return f"postgresql://{username}:{password}@{host}:{port}/{database}"
+            user = quote(username, safe="")
+            pwd = quote(password, safe="")
+            db = quote(database, safe="")
+            return f"postgresql://{user}:{pwd}@{host}:{port}/{db}"
         return None
 
     def _consumer_credentials(self, data: Mapping[str, str]) -> tuple[str | None, str | None]:

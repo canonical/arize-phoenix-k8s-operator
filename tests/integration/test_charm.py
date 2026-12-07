@@ -23,12 +23,20 @@ JUJU_WAIT_TIMEOUT = 1200
 
 @pytest.fixture(scope="module", name="app")
 def app_fixture(
+    request: pytest.FixtureRequest,
     juju: jubilant.Juju,
     charm_path: pathlib.Path,
     resource_images: dict[str, str],
 ):
     """Deploy the Arize Phoenix charm with PostgreSQL and wait until active."""
     juju.wait_timeout = JUJU_WAIT_TIMEOUT
+
+    if request.config.getoption("--no-juju-setup"):
+        # Reusing a model kept by a previous --keep-models run: the applications
+        # already exist, so do not deploy them again.
+        logger.info("--no-juju-setup set; reusing the existing %s deployment", APP_NAME)
+        yield APP_NAME
+        return
 
     juju.deploy(
         "postgresql-k8s",
@@ -73,7 +81,8 @@ def test_workload_online(app: str, juju: jubilant.Juju):
             return False
         try:
             return requests.get(phoenix_url, timeout=10).status_code == 200
-        except requests.ConnectionError:
+        except (requests.ConnectionError, requests.Timeout):
+            # A slow startup or a read timeout is "not online yet", so keep polling.
             return False
 
     juju.wait(is_online, timeout=JUJU_WAIT_TIMEOUT)

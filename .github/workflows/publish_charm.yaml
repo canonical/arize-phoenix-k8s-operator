@@ -1,11 +1,15 @@
 # Copyright 2026 Canonical
 # See LICENSE file for licensing details.
 #
-# This workflow reuses Canonical's operator-workflows publish workflow. On
-# every push to main it:
-#   - builds the rock (rock/) and the charm
-#   - pushes the rock image to GHCR (ghcr.io/<owner>/phoenix)
-#   - uploads the charm and the OCI image resource (phoenix-image) to Charmhub
+# This workflow reuses Canonical's operator-workflows publish workflow. The
+# publish workflow does not build the rock/charm itself — it pulls the build
+# artifacts from an integration-test run that matches the pushed Git tree (see
+# the `workflow-run-id` input). Publishing is therefore triggered by a successful
+# "Integration tests" run on `main` (rather than directly on push), and that run
+# is the source of the artifacts. On `main`:
+#   - integration tests build the rock and the charm, and push the rock image
+#   - a successful run then triggers this workflow, which uploads the charm and
+#     the OCI image resource (phoenix-image) to Charmhub
 #
 # The resource-mapping input maps the rock image name ("phoenix") to the charm
 # OCI resource name ("phoenix-image"). Requires a CHARMHUB_TOKEN secret.
@@ -13,13 +17,14 @@
 name: Publish to edge
 
 on:
-  push:
-    branches:
-      - main
-      - track/*
+  workflow_run:
+    workflows: ["Integration tests"]
+    types: [completed]
+    branches: [main]
 
 jobs:
   publish-to-edge:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
     uses: canonical/operator-workflows/.github/workflows/publish_charm.yaml@main
     permissions:
       actions: read
@@ -28,3 +33,5 @@ jobs:
     secrets: inherit
     with:
       resource-mapping: '{"phoenix": "phoenix-image"}'
+      # Use the build artifacts from the integration run that just succeeded.
+      workflow-run-id: ${{ github.event.workflow_run.id }}

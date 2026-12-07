@@ -17,6 +17,11 @@ name: Integration tests
 
 on:
   pull_request:
+  # Run on `main` too: the publish workflow releases the build artifacts produced by
+  # a successful integration run, so a merge to main must produce one.
+  push:
+    branches:
+      - main
   schedule:
     - cron: "0 15 * * SAT"
 
