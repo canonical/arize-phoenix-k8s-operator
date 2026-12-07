@@ -35,6 +35,7 @@ header:
       - 'trivy.yaml'
       - 'zap_rules.tsv'
       - 'lib/**'
+      - 'uv.lock'
       - 'rock/uv.lock'
       - 'rock/pyproject.toml'
     comment: on-failure
