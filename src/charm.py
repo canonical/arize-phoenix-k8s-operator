@@ -42,6 +42,11 @@ CONFIG_PORT_KEY = "phoenix-port"
 # Fallback command/startup used before the rock's plan is visible (normally the
 # plan is always available when we connect to Pebble).
 DEFAULT_SERVICE_COMMAND = "/bin/python3 -m phoenix.server.main serve"
+# The workload's release version, reported as the Juju workload version. Keep in
+# sync with the ``arize-phoenix==...`` pin in rock/pyproject.toml (and the rock's
+# ``version``). The charm runs in the operator container and cannot reach the
+# workload's ``localhost`` HTTP endpoint, so the version is not fetched over HTTP.
+WORKLOAD_VERSION = "22.1.0"
 
 
 class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
@@ -126,18 +131,8 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         self.unit.status = ops.ActiveStatus()
 
     def _set_workload_version(self) -> None:
-        """Report the Phoenix version Juju exposes as the unit's workload version.
-
-        The version endpoint may not respond for a moment after the workload
-        reports ready, so retry before giving up.
-        """
-        for _ in range(10):
-            version = arize_phoenix.get_version(port=self._port())
-            if version is not None:
-                logger.info("setting workload version to %s", version)
-                self.unit.set_workload_version(version)
-                return
-            time.sleep(1)
+        """Report the Phoenix release version as the unit's workload version."""
+        self.unit.set_workload_version(WORKLOAD_VERSION)
 
     def _on_restart_action(self, event: ops.ActionEvent):
         """Handle the restart action."""

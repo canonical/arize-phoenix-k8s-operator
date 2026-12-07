@@ -46,11 +46,6 @@ MOCK_LAYER = ops.pebble.Layer(
 )
 
 
-def mock_get_version(*args, **kwargs):
-    """Get a mock version string without executing the workload code."""
-    return "22.1.0"
-
-
 def make_container(check_status: ops.pebble.CheckStatus) -> testing.Container:
     """Build a test container with the given check status."""
     check_in = testing.CheckInfo(
@@ -69,13 +64,12 @@ def make_container(check_status: ops.pebble.CheckStatus) -> testing.Container:
     )
 
 
-def test_pebble_ready(monkeypatch: pytest.MonkeyPatch):
+def test_pebble_ready():
     """Test that the charm has the correct state after handling the pebble-ready event."""
     # Arrange:
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
     container_in = make_container(ops.pebble.CheckStatus.UP)
     state_in = testing.State(containers={container_in})
-    monkeypatch.setattr("charm.arize_phoenix.get_version", mock_get_version)
 
     # Act:
     state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
