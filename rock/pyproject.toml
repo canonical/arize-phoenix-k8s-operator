@@ -1,0 +1,11 @@
+# Minimal uv project that installs the published Arize Phoenix wheel.
+# The wheel already contains the compiled web UI, so no source build or
+# frontend build step is needed in the rock. Kept in sync with the pinned
+# version in rockcraft.yaml.
+[project]
+name = "phoenix"
+version = "22.1.0"
+requires-python = ">=3.11,<3.16"
+dependencies = [
+  "arize-phoenix[container,pg]==22.1.0",
+]

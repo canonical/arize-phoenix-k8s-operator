@@ -1,0 +1,27 @@
+# Copyright 2026 Canonical
+# See LICENSE file for licensing details.
+#
+# This workflow reuses Canonical's operator-workflows integration test workflow:
+# it builds the rock (rock/) and the charm, pushes the rock image to GHCR
+# (ghcr.io/<owner>/phoenix), and runs the tox "integration" target against a
+# microk8s cluster with the built charm and image.
+
+name: Integration tests
+
+on:
+  pull_request:
+  schedule:
+    - cron: "0 15 * * SAT"
+
+jobs:
+  integration-test:
+    uses: canonical/operator-workflows/.github/workflows/integration_test.yaml@main
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    secrets: inherit
+    with:
+      working-directory: .
+      upload-image: registry
+      with-uv: true

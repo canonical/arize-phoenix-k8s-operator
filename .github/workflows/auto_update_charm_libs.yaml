@@ -1,0 +1,20 @@
+# Copyright 2026 Canonical
+# See LICENSE file for licensing details.
+#
+# This workflow reuses Canonical's operator-workflows auto-update workflow,
+# which keeps Charmhub charm libraries in the repo up to date by opening PRs.
+
+name: Auto-update charm libraries
+
+on:
+  schedule:
+    - cron: "0 1 * * *"
+
+jobs:
+  auto-update-libs:
+    uses: canonical/operator-workflows/.github/workflows/auto_update_charm_libs.yaml@main
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    secrets: inherit

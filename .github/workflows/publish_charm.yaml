@@ -1,0 +1,30 @@
+# Copyright 2026 Canonical
+# See LICENSE file for licensing details.
+#
+# This workflow reuses Canonical's operator-workflows publish workflow. On
+# every push to main it:
+#   - builds the rock (rock/) and the charm
+#   - pushes the rock image to GHCR (ghcr.io/<owner>/phoenix)
+#   - uploads the charm and the OCI image resource (phoenix-image) to Charmhub
+#
+# The resource-mapping input maps the rock image name ("phoenix") to the charm
+# OCI resource name ("phoenix-image"). Requires a CHARMHUB_TOKEN secret.
+
+name: Publish to edge
+
+on:
+  push:
+    branches:
+      - main
+      - track/*
+
+jobs:
+  publish-to-edge:
+    uses: canonical/operator-workflows/.github/workflows/publish_charm.yaml@main
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    secrets: inherit
+    with:
+      resource-mapping: '{"phoenix": "phoenix-image"}'

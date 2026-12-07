@@ -13,14 +13,83 @@ Use links instead.
 Charmhub package name: arize-phoenix-k8s-operator
 More information: https://charmhub.io/arize-phoenix-k8s-operator
 
-Describe your charm in one or two sentences.
+A Juju charmed operator for [Arize Phoenix](https://github.com/Arize-ai/phoenix),
+an open source AI observability platform for LLM application experimentation,
+evaluation, and troubleshooting.
+
+## Repository layout
+
+- `rock/` — the Rockcraft project that builds the Phoenix workload OCI image
+  from the published `arize-phoenix` wheel (`rock/rockcraft.yaml`).
+- `charmcraft.yaml` — the Kubernetes charm. The workload container runs the
+  image produced by the rock.
+- `.github/workflows/` — CI/CD based on Canonical's
+  [`operator-workflows`](https://github.com/canonical/operator-workflows)
+  reusable workflows.
+
+## Continuous integration / release
+
+The repository reuses Canonical's `operator-workflows` reusable workflows:
+
+- `test.yaml` — lint, static analysis and unit tests on every pull request.
+- `integration_test.yaml` — builds the rock and charm, pushes the rock image
+  to GHCR (`ghcr.io/<owner>/phoenix`), deploys to microk8s, and runs the
+  integration tests (which relate the charm to `postgresql-k8s`).
+- `publish_charm.yaml` — on push to `main`, builds the rock, pushes it to
+  GHCR, and publishes the charm plus the `phoenix-image` OCI resource to
+  Charmhub. Requires a `CHARMHUB_TOKEN` secret.
+- `promote_charm.yaml` — promote the charm between channels.
+- `auto_update_charm_libs.yaml` — keep Charmhub charm libraries up to date.
+
+The charm's `phoenix-image` resource intentionally declares no
+`upstream-source`: the publish workflow builds the rock, pushes it to GHCR and
+uploads it as the charm's OCI resource, so the released charm runs the image
+this repository publishes.
+
+## Build the rock
+
+The rock installs the published `arize-phoenix[container,pg]==22.1.0` wheel
+from PyPI using Rockcraft's `fastapi-framework` extension. The published wheel
+already contains the compiled web UI, so no upstream source clone or frontend
+build is required.
+
+```shell
+cd rock
+ROCKCRAFT_ENABLE_EXPERIMENTAL_EXTENSIONS=1 rockcraft pack
+```
+
+The resulting OCI archive can be pushed to your registry, for example with the
+`skopeo` binary shipped with Rockcraft (use `--insecure-policy` when the host
+has no containers policy file):
+
+```shell
+/snap/rockcraft/current/bin/skopeo \
+  --insecure-policy copy \
+  oci-archive:phoenix_22.1.0_arm64.rock \
+  docker://ghcr.io/your-org/arize-phoenix:22.1.0
+```
+
+Then point the charm's `phoenix-image` resource at that image (see
+`charmcraft.yaml`).
+
+## Build the charm
+
+Build the charm in this git repository using:
+
+```shell
+charmcraft pack
+```
+
+## Deploy
+
+```shell
+juju deploy ./arize-phoenix-k8s-operator.charm \
+  --resource phoenix-image=ghcr.io/your-org/arize-phoenix:22.1.0
+```
 
 ## Other resources
 
-<!-- If your charm is documented somewhere else other than Charmhub, provide a link separately. -->
-
-- [Read more](https://example.com)
-
+- [Arize Phoenix upstream](https://github.com/Arize-ai/phoenix)
+- [Arize Phoenix self-hosting docs](https://arize.com/docs/phoenix/self-hosting)
 - [Contributing](CONTRIBUTING.md) <!-- or link to other contribution documentation -->
-
 - See the [Juju documentation](https://documentation.ubuntu.com/juju/3.6/howto/manage-charms/) for more information about developing and improving charms.

@@ -1,4 +1,4 @@
-# Copyright 2026 Ali Kelkawi
+# Copyright 2026 Canonical
 # See LICENSE file for licensing details.
 #
 # To learn more about testing, see https://canonical.com/juju/docs/ops/latest/explanation/testing/
@@ -7,19 +7,24 @@ import ops
 import pytest
 from ops import testing
 
-from charm import API_TOKEN_LABEL, APP_SECRET_LABEL, SERVICE_NAME, ArizePhoenixK8SOperatorCharm
-
-CHECK_NAME = "service-ready"  # Name of Pebble check in the mock workload container.
+from charm import (
+    CHECK_NAME,
+    CONTAINER_NAME,
+    DATABASE_RELATION,
+    SERVICE_NAME,
+    ArizePhoenixK8SOperatorCharm,
+)
 
 # A minimal Pebble layer for our testing.Container objects.
-# Our charm doesn't retrieve the service command or the check URL
-# from Pebble, so this layer doesn't need a real command or URL.
+# The real container image is the phoenix rock, which ships a Pebble layer
+# running `python3 -m phoenix.server.main serve`; the charm merges the runtime
+# environment and a readiness check on top of that service.
 MOCK_LAYER = ops.pebble.Layer(
     {
         "services": {
             SERVICE_NAME: {
-                "override": "replace",
-                "command": "mock-command",
+                "override": "merge",
+                "command": "python3 -m phoenix.server.main serve",
                 "startup": "enabled",
             }
         },
@@ -30,7 +35,7 @@ MOCK_LAYER = ops.pebble.Layer(
                 "threshold": 3,
                 "startup": "enabled",
                 "http": {
-                    "url": "http://localhost:1234/mock-endpoint",
+                    "url": "http://localhost:6006/arize_phoenix_version",
                 },
             }
         },
@@ -38,9 +43,9 @@ MOCK_LAYER = ops.pebble.Layer(
 )
 
 
-def mock_get_version():
+def mock_get_version(*args, **kwargs):
     """Get a mock version string without executing the workload code."""
-    return "1.0.0"
+    return "22.1.0"
 
 
 def make_container(check_status: ops.pebble.CheckStatus) -> testing.Container:
@@ -51,7 +56,7 @@ def make_container(check_status: ops.pebble.CheckStatus) -> testing.Container:
         status=check_status,
     )
     return testing.Container(
-        "some-container",
+        CONTAINER_NAME,
         can_connect=True,
         layers={"base": MOCK_LAYER},
         service_statuses={SERVICE_NAME: ops.pebble.ServiceStatus.INACTIVE},
@@ -73,7 +78,7 @@ def test_pebble_ready(monkeypatch: pytest.MonkeyPatch):
     # Assert:
     container_out = state_out.get_container(container_in.name)
     assert container_out.service_statuses[SERVICE_NAME] == ops.pebble.ServiceStatus.ACTIVE
-    assert state_out.workload_version is not None
+    assert state_out.workload_version == "22.1.0"
     assert state_out.unit_status == testing.ActiveStatus()
 
 
@@ -99,7 +104,7 @@ def test_restart_action():
         status=ops.pebble.CheckStatus.UP,  # Simulate the Pebble check passing.
     )
     container_in = testing.Container(
-        "some-container",
+        CONTAINER_NAME,
         can_connect=True,
         layers={"base": MOCK_LAYER},
         service_statuses={SERVICE_NAME: ops.pebble.ServiceStatus.INACTIVE},
@@ -126,7 +131,7 @@ def test_restart_action_service_not_ready():
         status=ops.pebble.CheckStatus.DOWN,  # Simulate the Pebble check failing.
     )
     container_in = testing.Container(
-        "some-container",
+        CONTAINER_NAME,
         can_connect=True,
         layers={"base": MOCK_LAYER},
         service_statuses={SERVICE_NAME: ops.pebble.ServiceStatus.INACTIVE},
@@ -143,7 +148,7 @@ def test_restart_action_container_not_ready():
     """Test that the restart action fails when the container can't be reached."""
     # Arrange:
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
-    container_in = testing.Container("some-container", can_connect=False)
+    container_in = testing.Container(CONTAINER_NAME, can_connect=False)
     state_in = testing.State(containers={container_in})
 
     # Act & assert:
@@ -158,192 +163,73 @@ def test_restart_action_container_not_ready():
     )
 
 
-def test_pebble_ready_creates_app_secret(monkeypatch: pytest.MonkeyPatch):
-    """Test that the charm creates an app-managed workload secret on pebble-ready (leader)."""
+def test_config_changed_updates_environment():
+    """Test that config-changed replans the layer with the configured port."""
     # Arrange:
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
     container_in = make_container(ops.pebble.CheckStatus.UP)
-    state_in = testing.State(containers={container_in}, leader=True)
-    monkeypatch.setattr("charm.arize_phoenix.get_version", mock_get_version)
+    state_in = testing.State(
+        containers={container_in},
+        config={"phoenix-port": 7000},
+    )
 
     # Act:
-    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+    state_out = ctx.run(ctx.on.config_changed(), state_in)
 
-    # Assert — the app-owned secret should appear in the output state with a 'password' key:
-    app_secrets = [s for s in state_out.secrets if s.label == APP_SECRET_LABEL]
-    assert len(app_secrets) == 1
-    assert app_secrets[0].latest_content is not None
-    assert "password" in app_secrets[0].latest_content
+    # Assert:
+    container_out = state_out.get_container(container_in.name)
+    plan = container_out.plan
+    service = plan.services[SERVICE_NAME]
+    assert service.environment["PHOENIX_PORT"] == "7000"
 
 
-def test_pebble_ready_app_secret_already_exists(monkeypatch: pytest.MonkeyPatch):
-    """Test that pebble-ready is idempotent when the app secret already exists."""
+def test_database_relation_sets_environment():
+    """Test that a ready database relation sets PHOENIX_SQL_DATABASE_URL."""
     # Arrange:
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
     container_in = make_container(ops.pebble.CheckStatus.UP)
-    existing_secret = testing.Secret(
-        tracked_content={"password": "existing-password"},
-        label=APP_SECRET_LABEL,
-        owner="app",
+    app_relation_data = {
+        "database": "phoenix",
+        "endpoints": "postgresql:5432",
+        "username": "phoenix-user",
+        "password": "phoenix-password",
+    }
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data=app_relation_data,
     )
-    state_in = testing.State(containers={container_in}, leader=True, secrets={existing_secret})
-    monkeypatch.setattr("charm.arize_phoenix.get_version", mock_get_version)
+    state_in = testing.State(containers={container_in}, relations={relation})
 
     # Act:
-    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
-
-    # Assert — the existing secret is still present; no extra secret was created:
-    app_secrets = [s for s in state_out.secrets if s.label == APP_SECRET_LABEL]
-    assert len(app_secrets) == 1
-
-
-def test_config_changed_with_api_token():
-    """Test that config-changed resolves a user-provided secret and goes active."""
-    # Arrange:
-    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
-    secret = testing.Secret(
-        tracked_content={"token": "my-secret-api-token"},
-        owner=None,  # user-owned secret (not app- or unit-owned)
-    )
-    state_in = testing.State(
-        secrets={secret},
-        config={"api-token": secret.id},
-    )
-
-    # Act:
-    state_out = ctx.run(ctx.on.config_changed(), state_in)
+    state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
 
     # Assert:
-    assert state_out.unit_status == testing.ActiveStatus()
-
-
-def test_config_changed_api_token_not_found():
-    """Test that config-changed blocks when the secret URI is not accessible."""
-    # Arrange:
-    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
-    state_in = testing.State(
-        config={"api-token": "secret:doesnotexist00000000"},
-        # No matching secret in state — simulates the secret not being granted.
+    container_out = state_out.get_container(container_in.name)
+    plan = container_out.plan
+    service = plan.services[SERVICE_NAME]
+    assert service.environment["PHOENIX_SQL_DATABASE_URL"] == (
+        "postgresql://phoenix-user:phoenix-password@postgresql:5432/phoenix"
     )
 
+
+def test_database_relation_not_ready_no_environment():
+    """Test that an empty database relation does not set PHOENIX_SQL_DATABASE_URL."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data={},  # Relation exists but the backend has not populated data yet.
+    )
+    state_in = testing.State(containers={container_in}, relations={relation})
+
     # Act:
-    state_out = ctx.run(ctx.on.config_changed(), state_in)
+    state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
 
     # Assert:
-    assert isinstance(state_out.unit_status, testing.BlockedStatus)
-
-
-def test_config_changed_api_token_missing_key():
-    """Test that config-changed blocks when the secret has no 'token' key."""
-    # Arrange:
-    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
-    secret = testing.Secret(
-        tracked_content={"not-token": "my-secret-api-token"},
-        owner=None,  # user-owned secret (not app- or unit-owned)
-    )
-    state_in = testing.State(
-        secrets={secret},
-        config={"api-token": secret.id},
-    )
-
-    # Act:
-    state_out = ctx.run(ctx.on.config_changed(), state_in)
-
-    # Assert:
-    assert isinstance(state_out.unit_status, testing.BlockedStatus)
-
-
-def test_config_changed_no_token():
-    """Test that config-changed without api-token set does nothing."""
-    # Arrange:
-    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
-    state_in = testing.State()
-
-    # Act:
-    state_out = ctx.run(ctx.on.config_changed(), state_in)
-
-    # Assert — status unchanged (charm hasn't done anything yet):
-    assert not isinstance(state_out.unit_status, testing.BlockedStatus)
-
-
-def test_secret_rotate():
-    """Test that secret-rotate generates a new revision of the workload password."""
-    # Arrange:
-    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
-    secret = testing.Secret(
-        tracked_content={"password": "old-password"},
-        label=APP_SECRET_LABEL,
-        owner="app",
-    )
-    state_in = testing.State(secrets={secret}, leader=True)
-
-    # Act:
-    state_out = ctx.run(ctx.on.secret_rotate(secret), state_in)
-
-    # Assert — a new revision with a different password should have been added:
-    out_secret = state_out.get_secret(label=APP_SECRET_LABEL)
-    assert out_secret.latest_content is not None
-    assert "password" in out_secret.latest_content
-    assert out_secret.latest_content["password"] != "old-password"
-
-
-def test_secret_expired():
-    """Test that secret-expired replaces the expired password with a new revision."""
-    # Arrange:
-    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
-    secret = testing.Secret(
-        tracked_content={"password": "expired-password"},
-        label=APP_SECRET_LABEL,
-        owner="app",
-    )
-    state_in = testing.State(secrets={secret}, leader=True)
-
-    # Act — simulate the tracked revision expiring:
-    state_out = ctx.run(ctx.on.secret_expired(secret, revision=1), state_in)
-
-    # Assert — a new revision should have been added, not the old one removed:
-    out_secret = state_out.get_secret(label=APP_SECRET_LABEL)
-    assert out_secret.latest_content is not None
-    assert out_secret.latest_content["password"] != "expired-password"
-
-
-def test_secret_changed_new_api_token_revision():
-    """Test that the charm picks up a new revision of the user-provided api-token."""
-    # Arrange:
-    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
-    secret = testing.Secret(
-        tracked_content={"token": "old-api-token"},
-        latest_content={"token": "new-api-token"},
-        label=API_TOKEN_LABEL,
-        owner=None,  # user-owned secret (not app- or unit-owned)
-    )
-    state_in = testing.State(secrets={secret}, config={"api-token": secret.id})
-
-    # Act:
-    state_out = ctx.run(ctx.on.secret_changed(secret), state_in)
-
-    # Assert — the charm refreshed, so it now tracks the latest revision:
-    out_secret = state_out.get_secret(label=API_TOKEN_LABEL)
-    assert out_secret.tracked_content == {"token": "new-api-token"}
-    assert state_out.unit_status == testing.ActiveStatus()
-
-
-def test_secret_remove():
-    """Test that secret-remove cleans up a revision that no unit is using."""
-    # Arrange — rotate twice, so that revision 2 is neither the oldest revision
-    # nor the newest one:
-    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
-    secret = testing.Secret(
-        tracked_content={"password": "first-password"},
-        label=APP_SECRET_LABEL,
-        owner="app",
-    )
-    state = testing.State(secrets={secret}, leader=True)
-    for _ in range(2):
-        state = ctx.run(ctx.on.secret_rotate(state.get_secret(label=APP_SECRET_LABEL)), state)
-
-    # Act — Juju reports that revision 2 is no longer tracked by any unit:
-    ctx.run(ctx.on.secret_remove(state.get_secret(label=APP_SECRET_LABEL), revision=2), state)
-
-    # Assert — the charm asked Juju to remove that revision:
-    assert ctx.removed_secret_revisions == [2]
+    container_out = state_out.get_container(container_in.name)
+    plan = container_out.plan
+    service = plan.services[SERVICE_NAME]
+    assert "PHOENIX_SQL_DATABASE_URL" not in service.environment

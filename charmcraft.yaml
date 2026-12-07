@@ -1,23 +1,27 @@
+# Copyright 2026 Canonical
+# See LICENSE file for licensing details.
+#
 # This file configures Charmcraft.
 # See https://documentation.ubuntu.com/charmcraft/stable/reference/files/charmcraft-yaml-file/
 type: charm
 name: arize-phoenix-k8s-operator
-title: Charm Template
-summary: A very short one-line summary of the charm.
+title: Arize Phoenix Kubernetes Operator
+summary: Charmed operator for the Arize Phoenix AI observability platform.
 description: |
-  A single sentence that says what the charm is, concisely and memorably.
+  This charm deploys and operates Arize Phoenix, an open source AI
+  observability platform for LLM application experimentation, evaluation, and
+  troubleshooting. It uses the OCI image built from `rock/rockcraft.yaml`.
 
-  A paragraph of one to three short sentences, that describe what the charm does.
-
-  A third paragraph that explains what need the charm meets.
-
-  Finally, a paragraph that describes whom the charm is useful for.
+  The charm manages the Phoenix workload container, exposes the web UI and API
+  on the Phoenix HTTP port (default 6006), and can be related to PostgreSQL for
+  persistent trace storage.
 
 # Documentation:
 # https://documentation.ubuntu.com/charmcraft/stable/howto/build-guides/select-platforms/
 base: ubuntu@24.04
 platforms:
   amd64:
+  arm64:
 
 assumes:
   - juju >= 3.6
@@ -39,26 +43,11 @@ parts:
 # https://documentation.ubuntu.com/juju/3.6/reference/configuration/#application-configuration
 config:
   options:
-    # An example config option to customise the log level of the workload
-    log-level:
+    phoenix-port:
       description: |
-        Configures the log level of the workload.
-
-        Acceptable values are: "info", "debug", "warning", "error" and "critical"
-      default: "info"
-      type: string
-    # A config option that points to a user-provided secret containing an API token.
-    # See https://canonical.com/juju/docs/juju-cli/3.6/howto/manage-secrets/
-    api-token:
-      description: |
-        URI of a Juju user secret containing the API token for the workload.
-        The secret must have a 'token' key.
-
-        Create the secret: juju add-secret my-api-token token=<value>
-                           (returns a URI)
-        Grant access:      juju grant-secret <uri> arize-phoenix-k8s-operator
-        Set this option:   juju config arize-phoenix-k8s-operator api-token=<uri>
-      type: secret
+        TCP port on which the Phoenix web UI and API are served.
+      default: 6006
+      type: int
 
 # (Optional) Actions that an operator can run against a unit.
 # More information on this section at:
@@ -76,20 +65,30 @@ actions:
 # Your workload's containers.
 # https://documentation.ubuntu.com/charmcraft/stable/reference/files/charmcraft-yaml-file/#containers
 containers:
-  some-container:
-    resource: some-container-image
+  phoenix:
+    resource: phoenix-image
+    mounts:
+      - storage: phoenix-data
+        location: /app-data
 
 # This field populates the Resources tab on Charmhub.
 # https://documentation.ubuntu.com/charmcraft/stable/reference/files/charmcraft-yaml-file/#resources
 resources:
-  # An OCI image resource for each container listed above.
-  # You may remove this if your charm will run without a workload sidecar container.
-  some-container-image:
+  # The OCI image built from rock/rockcraft.yaml. The publish workflow
+  # (canonical/operator-workflows) builds the rock, pushes it to GHCR and
+  # uploads it here as the charm's OCI resource, so the charm runs the image
+  # released in this repository. No `upstream-source` is set on purpose: the
+  # publish action only uploads OCI resources that do not declare one.
+  phoenix-image:
     type: oci-image
-    description: OCI image for the 'some-container' container
-    # The upstream-source field is ignored by Charmcraft and Juju, but it can be
-    # useful to developers in identifying the source of the OCI image. It is also
-    # used by the 'canonical/charming-actions' GitHub action for automated releases.
-    # The test_deploy function in tests/integration/test_charm.py reads upstream-source
-    # to determine which OCI image to use when running the charm's integration tests.
-    upstream-source: docker.io/library/ubuntu:26.04  # Change this to your OCI image.
+    description: OCI image for the Phoenix workload container.
+
+storage:
+  phoenix-data:
+    type: filesystem
+    description: Phoenix working directory (SQLite traces, WASM sandbox cache).
+
+# (Optional) Relations your charm requires.
+requires:
+  postgresql:
+    interface: postgresql_client

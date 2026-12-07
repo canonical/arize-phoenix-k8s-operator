@@ -1,4 +1,4 @@
-# Copyright 2026 Ali Kelkawi
+# Copyright 2026 Canonical
 # See LICENSE file for licensing details.
 #
 # The integration tests use the Jubilant library and the pytest-jubilant plugin.
@@ -12,67 +12,75 @@ import pathlib
 
 import jubilant
 import pytest
-import yaml
+import requests
 
 logger = logging.getLogger(__name__)
 
-METADATA = yaml.safe_load(pathlib.Path("charmcraft.yaml").read_text())
+APP_NAME = "arize-phoenix-k8s-operator"
+PHOENIX_PORT = 6006
+JUJU_WAIT_TIMEOUT = 1200
 
 
-@pytest.mark.juju_setup
-def test_deploy(charm: pathlib.Path, juju: jubilant.Juju):
-    """Deploy the charm under test."""
-    resources = {
-        "some-container-image": METADATA["resources"]["some-container-image"]["upstream-source"]
-    }
-    juju.deploy(charm, app="arize-phoenix-k8s-operator", resources=resources)
-    juju.wait(jubilant.all_active)
+@pytest.fixture(scope="module", name="app")
+def app_fixture(
+    juju: jubilant.Juju,
+    charm_path: pathlib.Path,
+    resource_images: dict[str, str],
+):
+    """Deploy the Arize Phoenix charm with PostgreSQL and wait until active."""
+    juju.wait_timeout = JUJU_WAIT_TIMEOUT
 
-
-def test_restart(charm: pathlib.Path, juju: jubilant.Juju):
-    """Restart the workload with the restart action."""
-    juju.run("arize-phoenix-k8s-operator/0", "restart")
-
-
-def test_app_managed_secret_created(charm: pathlib.Path, juju: jubilant.Juju):
-    """Check that the charm created the app-managed workload password on pebble-ready."""
-    labels = [secret.label for secret in juju.secrets()]
-    assert "workload-password" in labels, (
-        "Expected the charm to create a 'workload-password' app secret on start. "
-        "Check that the leader unit ran pebble-ready successfully."
+    juju.deploy(
+        "postgresql-k8s",
+        channel="16/stable",
+        base="ubuntu@24.04",
+        trust=True,
+        config={"profile": "testing"},
+    )
+    juju.wait(
+        lambda status: jubilant.all_active(status, "postgresql-k8s"),
+        timeout=JUJU_WAIT_TIMEOUT,
     )
 
+    juju.deploy(
+        charm_path,
+        app=APP_NAME,
+        resources=resource_images,
+    )
+    juju.wait(lambda status: jubilant.all_waiting(status, APP_NAME))
 
-def test_user_secret(charm: pathlib.Path, juju: jubilant.Juju):
-    """Test that the charm resolves a user-provided api-token secret."""
-    # Create a user secret with a 'token' key, grant the charm access, and
-    # point the charm at it.
-    secret_uri = juju.add_secret("test-api-token", {"token": "shortvalue"})
-    juju.grant_secret(secret_uri, "arize-phoenix-k8s-operator")
-    juju.config("arize-phoenix-k8s-operator", {"api-token": secret_uri})
-    juju.wait(jubilant.all_active)
+    juju.integrate(APP_NAME, "postgresql-k8s:database")
+    juju.wait(jubilant.all_active, timeout=JUJU_WAIT_TIMEOUT)
 
-    # The charm logs the length of the token it resolved.
-    assert "api-token resolved (10 chars)" in juju.debug_log()
-
-    # Act — add a new revision of the same secret. Juju notifies the charm with
-    # a secret-changed event, and the charm re-reads the content.
-    juju.update_secret(secret_uri, {"token": "a-much-longer-token-value"})
-    juju.wait(jubilant.all_active)
-
-    # Assert — the charm picked up the new revision, not the original one.
-    assert "api-token resolved (25 chars)" in juju.debug_log()
-
-    # Clean up: reset the config option so subsequent tests start clean.
-    juju.config("arize-phoenix-k8s-operator", reset=["api-token"])
-    juju.wait(jubilant.all_active)
+    yield APP_NAME
 
 
-# If you implement arize_phoenix.get_version in the charm source,
-# remove the @pytest.mark.skip line to enable this test.
-# Alternatively, remove this test if you don't need it.
-@pytest.mark.skip(reason="arize_phoenix.get_version is not implemented")
-def test_workload_version_is_set(charm: pathlib.Path, juju: jubilant.Juju):
+def test_workload_online(app: str, juju: jubilant.Juju):
+    """Check that the Phoenix workload is serving HTTP requests on its port."""
+    status = juju.status()
+    address = status.apps[app].units[f"{app}/0"].address or status.apps[app].address
+    phoenix_url = f"http://{address}:{PHOENIX_PORT}"
+
+    def is_online(status):
+        if not jubilant.all_active(status):
+            return False
+        try:
+            return requests.get(phoenix_url, timeout=10).status_code == 200
+        except requests.ConnectionError:
+            return False
+
+    juju.wait(is_online, timeout=JUJU_WAIT_TIMEOUT)
+    response = requests.get(phoenix_url, timeout=10)
+    assert response.status_code == 200
+
+
+def test_restart(app: str, juju: jubilant.Juju):
+    """Restart the workload with the restart action."""
+    juju.run(f"{app}/0", "restart")
+    juju.wait(jubilant.all_active, timeout=JUJU_WAIT_TIMEOUT)
+
+
+def test_workload_version_is_set(app: str, juju: jubilant.Juju):
     """Check that the correct version of the workload is running."""
-    version = juju.status().apps["arize-phoenix-k8s-operator"].version
-    assert version == "3.14"  # Replace 3.14 by the expected version of the workload.
+    version = juju.status().apps[app].version
+    assert version == "22.1.0"  # Replace 22.1.0 by the expected version of the workload.
