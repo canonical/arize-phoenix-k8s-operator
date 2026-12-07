@@ -12,6 +12,18 @@ import pathlib
 import pytest
 
 
+def _addoption_if_absent(parser: pytest.Parser, *args, **kwargs) -> None:
+    """Register a CLI option unless another plugin already registered it.
+
+    Registering an option a second time is a hard error, so options whose names
+    are commonly owned by other plugins go through here.
+    """
+    try:
+        parser.addoption(*args, **kwargs)
+    except ValueError:
+        pass
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     """Register the charm file and OCI image options passed by operator-workflows."""
     parser.addoption("--charm-file", action="append", default=[], help="Path to the built charm.")
@@ -21,6 +33,42 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=[],
         help="Reference to the Phoenix OCI image built by the rock.",
     )
+    # operator-workflows always passes the options below to `tox -e integration`.
+    # pytest-jubilant spells some of them differently, so accept the workflow's
+    # spellings and translate them to the pytest-jubilant options in
+    # pytest_configure.
+    _addoption_if_absent(
+        parser,
+        "--model",
+        action="store",
+        default=None,
+        help="Prefix for the Juju model used by the tests (maps to --juju-model).",
+    )
+    _addoption_if_absent(
+        parser,
+        "--keep-models",
+        action="store_true",
+        default=False,
+        help="Keep the models created by the tests (maps to --no-juju-teardown).",
+    )
+    _addoption_if_absent(
+        parser,
+        "--series",
+        action="store",
+        default=None,
+        help="Series to deploy (accepted for operator-workflows compatibility).",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Translate operator-workflows options to the pytest-jubilant equivalents."""
+    if config.getoption("--keep-models"):
+        # operator-workflows always passes --keep-models. pytest-jubilant spells the
+        # same intent --no-juju-teardown.
+        config.option.no_juju_teardown = True
+    if model := config.getoption("--model"):
+        # pytest-jubilant names its fixed model-name prefix --juju-model.
+        config.option.juju_model = model
 
 
 @pytest.fixture(scope="session")

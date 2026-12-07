@@ -47,7 +47,14 @@ def app_fixture(
         app=APP_NAME,
         resources=resource_images,
     )
-    juju.wait(lambda status: jubilant.all_waiting(status, APP_NAME))
+    # Wait for the standalone charm to become active before relating it. PostgreSQL
+    # is optional, so the charm becomes active without a database relation; waiting
+    # on a transient startup (waiting/maintenance) status could time out after the
+    # workload has already come up.
+    juju.wait(
+        lambda status: jubilant.all_active(status, APP_NAME),
+        timeout=JUJU_WAIT_TIMEOUT,
+    )
 
     juju.integrate(APP_NAME, "postgresql-k8s:database")
     juju.wait(jubilant.all_active, timeout=JUJU_WAIT_TIMEOUT)

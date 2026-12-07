@@ -6,6 +6,7 @@
 
 import logging
 import time
+from collections.abc import Mapping
 
 import ops
 
@@ -20,6 +21,21 @@ CONTAINER_NAME = "phoenix"  # Name of the workload container, matches charmcraft
 SERVICE_NAME = "fastapi"
 CHECK_NAME = "phoenix-ready"  # Name of the Pebble readiness check we add.
 DATABASE_RELATION = "postgresql"
+# The PostgreSQL database we request over the `postgresql_client` interface (see
+# https://charmhub.io/integrations/postgresql_client).
+DATABASE_NAME = "phoenix"
+# The provider publishes credentials either directly in the application databag
+# (when a side doesn't support Juju Secrets) or in a Juju Secret referenced by
+# the `secret-user` field.
+SECRET_USER_FIELD = "secret-user"
+# A layer owned by the charm (distinct from the rock layers) that carries the
+# runtime environment and the readiness check. The layer is replaced wholesale
+# (combine=False) on every update so that environment variables belonging to a
+# departing relation — e.g. PHOENIX_SQL_DATABASE_URL — are not merged into the
+# new plan, while the rock's service definition is preserved via override=merge.
+RUNTIME_LAYER_NAME = "runtime"
+
+CONFIG_PORT_KEY = "phoenix-port"
 
 
 class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
@@ -27,17 +43,28 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
 
     def __init__(self, framework: ops.Framework):
         super().__init__(framework)
-        framework.observe(self.on[CONTAINER_NAME].pebble_ready, self._on_pebble_ready)
-        framework.observe(self.on["restart"].action, self._on_restart_action)
-        framework.observe(self.on.config_changed, self._on_config_changed)
-        framework.observe(self.on[DATABASE_RELATION].relation_changed, self._on_database_changed)
-        framework.observe(self.on[DATABASE_RELATION].relation_broken, self._on_database_changed)
+
+        self.framework.observe(self.on[CONTAINER_NAME].pebble_ready, self._on_pebble_ready)
+        self.framework.observe(self.on["restart"].action, self._on_restart_action)
+        self.framework.observe(self.on.config_changed, self._on_config_changed)
+        self.framework.observe(
+            self.on[DATABASE_RELATION].relation_created, self._on_database_created
+        )
+        self.framework.observe(
+            self.on[DATABASE_RELATION].relation_changed, self._on_database_changed
+        )
+        self.framework.observe(
+            self.on[DATABASE_RELATION].relation_departed, self._on_database_departed
+        )
+        self.framework.observe(
+            self.on[DATABASE_RELATION].relation_broken, self._on_database_broken
+        )
         self.container = self.unit.get_container(CONTAINER_NAME)
 
     def _port(self) -> int:
-        return int(self.config.get("phoenix-port") or 6006)
+        return int(self.config.get(CONFIG_PORT_KEY) or 6006)
 
-    def _pebble_layer(self) -> ops.pebble.LayerDict:
+    def _pebble_layer(self, ignore_relation: ops.Relation | None = None) -> ops.pebble.LayerDict:
         """Return the Pebble layer that runs the Phoenix workload.
 
         The rock already provides the `fastapi` service command (python3 -m
@@ -47,7 +74,7 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         environment = {
             "PHOENIX_PORT": str(self._port()),
         }
-        db_url = self._database_url()
+        db_url = self._database_url(ignore_relation=ignore_relation)
         if db_url:
             environment["PHOENIX_SQL_DATABASE_URL"] = db_url
         return {
@@ -69,10 +96,19 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             },
         }
 
+    def _reconcile_ports(self) -> None:
+        """Expose the configured Phoenix port on the Kubernetes Service.
+
+        ``set_ports`` replaces the unit's open ports, closing any previously
+        configured port (e.g. after a ``phoenix-port`` change).
+        """
+        self.unit.set_ports(self._port())
+
     def _on_pebble_ready(self, event: ops.PebbleReadyEvent):
         """Handle pebble-ready event."""
         self.unit.status = ops.MaintenanceStatus("starting Phoenix workload")
-        self.container.add_layer("base", self._pebble_layer(), combine=True)
+        self._reconcile_ports()
+        self.container.add_layer(RUNTIME_LAYER_NAME, self._pebble_layer(), combine=False)
         self.container.replan()  # Starts the service (startup is enabled in the rock layer).
         self.wait_for_ready()
         version = arize_phoenix.get_version(port=self._port())
@@ -95,42 +131,93 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
 
     def _on_config_changed(self, event: ops.ConfigChangedEvent):
         """Handle config-changed — the Phoenix HTTP port may have changed."""
+        self._reconcile_ports()
         self._update_layer()
 
-    def _on_database_changed(self, event: ops.RelationChangedEvent):
-        """Handle database relation-changed — restart to pick up the new DB URL."""
+    def _on_database_created(self, event: ops.RelationCreatedEvent) -> None:
+        """Handle relation-created — ask (as leader) for the Phoenix database."""
+        self._request_database(event.relation)
+
+    def _on_database_changed(self, event: ops.RelationChangedEvent) -> None:
+        """Handle relation-changed — re-request the database and re-plan the layer."""
+        self._request_database(event.relation)
         self._update_layer()
 
-    def _update_layer(self) -> None:
+    def _on_database_departed(self, event: ops.RelationDepartedEvent) -> None:
+        """Handle relation-departed — drop the departing relation's connection data."""
+        self._update_layer(ignore_relation=event.relation)
+
+    def _on_database_broken(self, event: ops.RelationBrokenEvent) -> None:
+        """Handle relation-broken — remove the database connection settings."""
+        self._update_layer()
+
+    def _request_database(self, relation: ops.Relation) -> None:
+        """Request a database by writing its name into the relation databag.
+
+        The `postgresql_client` interface expects the requirer to publish the
+        database name in its *application* databag; only the leader can write
+        there, and the call is idempotent. The provider creates the database and
+        replies with connection data.
+        """
+        if not self.unit.is_leader():
+            return
+        relation.data[self.app]["database"] = DATABASE_NAME
+
+    def _update_layer(self, ignore_relation: ops.Relation | None = None) -> None:
         """Re-plan the Pebble layer when config or relations change."""
         if not self.container.can_connect():
             return
-        self.container.add_layer("base", self._pebble_layer(), combine=True)
+        self.container.add_layer(
+            RUNTIME_LAYER_NAME,
+            self._pebble_layer(ignore_relation=ignore_relation),
+            combine=False,
+        )
         self.container.replan()
 
-    def _database_url(self) -> str | None:
+    def _database_url(self, ignore_relation: ops.Relation | None = None) -> str | None:
         """Build a PostgreSQL connection string from the database relation.
 
-        The database relation uses the `postgresql_client` interface from the
-        data platform. The provider publishes `database`, `endpoints`
-        (host:port), `username` and `password` in the application databag;
-        build a URL Phoenix can consume via PHOENIX_SQL_DATABASE_URL.
+        Returns None until the provider has published the database name, a
+        host:port endpoint and credentials, so partial relation data never
+        produces an unusable URL.
         """
-        relation = self.model.get_relation(DATABASE_RELATION)
-        if relation is None:
-            return None
-        data = relation.data.get(relation.app) or {}
-        database = data.get("database")
-        # endpoints is a comma-separated list of host:port pairs.
-        endpoints = (data.get("endpoints") or "").split(",")
-        if not database or not endpoints:
-            logger.info("database relation present but not ready yet")
-            return None
-        host, _, port = endpoints[0].partition(":")
+        for relation in self.model.relations[DATABASE_RELATION]:
+            if ignore_relation is not None and relation.id == ignore_relation.id:
+                continue
+            if relation.app is None:
+                continue
+            data = relation.data[relation.app]
+            database = data.get("database")
+            # endpoints is a comma-separated list of host:port pairs.
+            endpoint = (data.get("endpoints") or "").partition(",")[0]
+            host, _, port = endpoint.partition(":")
+            username, password = self._consumer_credentials(data)
+            if not (database and host and port and username and password):
+                logger.info("database relation present but not ready yet")
+                continue
+            return f"postgresql://{username}:{password}@{host}:{port}/{database}"
+        return None
+
+    def _consumer_credentials(self, data: Mapping[str, str]) -> tuple[str | None, str | None]:
+        """Return the (username, password) the provider published for this relation.
+
+        The provider stores credentials either directly in the application
+        databag (when a side doesn't support Juju Secrets) or in a Juju Secret
+        referenced by the ``secret-user`` field.
+        """
         username = data.get("username")
         password = data.get("password")
-        auth = f"{username}:{password}@" if username and password else ""
-        return f"postgresql://{auth}{host}:{port}/{database}"
+        if username and password:
+            return username, password
+        secret_uri = data.get(SECRET_USER_FIELD)
+        if not secret_uri:
+            return username, password
+        try:
+            content = self.model.get_secret(id=secret_uri).get_content(refresh=True)
+        except ops.ModelError:
+            # The secret may not be readable yet (e.g. just after granting).
+            return username, password
+        return content.get("username") or username, content.get("password") or password
 
     def is_ready(self) -> bool:
         """Check whether the workload is ready to use."""

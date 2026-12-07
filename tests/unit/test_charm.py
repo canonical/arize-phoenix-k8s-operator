@@ -10,10 +10,13 @@ from ops import testing
 from charm import (
     CHECK_NAME,
     CONTAINER_NAME,
+    DATABASE_NAME,
     DATABASE_RELATION,
     SERVICE_NAME,
     ArizePhoenixK8SOperatorCharm,
 )
+
+PHOENIX_PORT = 6006
 
 # A minimal Pebble layer for our testing.Container objects.
 # The real container image is the phoenix rock, which ships a Pebble layer
@@ -80,11 +83,13 @@ def test_pebble_ready(monkeypatch: pytest.MonkeyPatch):
     assert container_out.service_statuses[SERVICE_NAME] == ops.pebble.ServiceStatus.ACTIVE
     assert state_out.workload_version == "22.1.0"
     assert state_out.unit_status == testing.ActiveStatus()
+    assert testing.TCPPort(PHOENIX_PORT) in state_out.opened_ports
 
 
-def test_pebble_ready_service_not_ready():
+def test_pebble_ready_service_not_ready(monkeypatch: pytest.MonkeyPatch):
     """Test that the charm raises an error if the workload isn't ready after Pebble starts it."""
     # Arrange:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
     container_in = make_container(ops.pebble.CheckStatus.DOWN)
     state_in = testing.State(containers={container_in})
@@ -121,9 +126,10 @@ def test_restart_action():
     assert state_out.unit_status == testing.ActiveStatus()
 
 
-def test_restart_action_service_not_ready():
+def test_restart_action_service_not_ready(monkeypatch: pytest.MonkeyPatch):
     """Test that the charm raises an error if the workload isn't ready after the restart."""
     # Arrange:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
     check_in = testing.CheckInfo(
         CHECK_NAME,
@@ -164,13 +170,14 @@ def test_restart_action_container_not_ready():
 
 
 def test_config_changed_updates_environment():
-    """Test that config-changed replans the layer with the configured port."""
+    """Test that config-changed replans the layer and opens the new port."""
     # Arrange:
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
     container_in = make_container(ops.pebble.CheckStatus.UP)
     state_in = testing.State(
         containers={container_in},
         config={"phoenix-port": 7000},
+        opened_ports={testing.TCPPort(PHOENIX_PORT)},  # Simulate the default port being open.
     )
 
     # Act:
@@ -181,6 +188,9 @@ def test_config_changed_updates_environment():
     plan = container_out.plan
     service = plan.services[SERVICE_NAME]
     assert service.environment["PHOENIX_PORT"] == "7000"
+    # The old port is closed and the new one is opened (set_ports replaces the set).
+    assert testing.TCPPort(PHOENIX_PORT) not in state_out.opened_ports
+    assert testing.TCPPort(7000) in state_out.opened_ports
 
 
 def test_database_relation_sets_environment():
@@ -232,4 +242,156 @@ def test_database_relation_not_ready_no_environment():
     container_out = state_out.get_container(container_in.name)
     plan = container_out.plan
     service = plan.services[SERVICE_NAME]
+    assert "PHOENIX_SQL_DATABASE_URL" not in service.environment
+
+
+def test_database_request_written_by_leader_on_relation_created():
+    """Test that the leader requests the database when the relation is created."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+    )
+    state_in = testing.State(containers={container_in}, relations={relation}, leader=True)
+
+    # Act:
+    state_out = ctx.run(ctx.on.relation_created(relation), state_in)
+
+    # Assert:
+    relation_out = state_out.get_relations(DATABASE_RELATION)[0]
+    assert relation_out.local_app_data["database"] == DATABASE_NAME
+
+
+def test_database_request_not_written_by_non_leader():
+    """Test that a non-leader unit does not write the database request."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+    )
+    state_in = testing.State(containers={container_in}, relations={relation}, leader=False)
+
+    # Act:
+    state_out = ctx.run(ctx.on.relation_created(relation), state_in)
+
+    # Assert:
+    relation_out = state_out.get_relations(DATABASE_RELATION)[0]
+    assert "database" not in relation_out.local_app_data
+
+
+def test_database_relation_incomplete_data_no_environment():
+    """Test that a partially populated relation does not produce an invalid URL."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    # The relation names a database but has not provided endpoints or credentials yet.
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data={"database": "phoenix"},
+    )
+    state_in = testing.State(containers={container_in}, relations={relation})
+
+    # Act:
+    state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
+
+    # Assert:
+    container_out = state_out.get_container(container_in.name)
+    plan = container_out.plan
+    service = plan.services[SERVICE_NAME]
+    assert "PHOENIX_SQL_DATABASE_URL" not in service.environment
+
+
+def test_database_relation_missing_credentials_no_environment():
+    """Test that endpoints without credentials do not produce an invalid URL."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    # An endpoint is present but the credentials have not been shared yet.
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data={"database": "phoenix", "endpoints": "postgresql:5432"},
+    )
+    state_in = testing.State(containers={container_in}, relations={relation})
+
+    # Act:
+    state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
+
+    # Assert:
+    container_out = state_out.get_container(container_in.name)
+    plan = container_out.plan
+    service = plan.services[SERVICE_NAME]
+    assert "PHOENIX_SQL_DATABASE_URL" not in service.environment
+
+
+def test_database_relation_secret_credentials_environment():
+    """Test that a relation providing credentials in a Juju secret sets the DB URL."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    secret = testing.Secret(
+        id="secret:postgresql-user",
+        tracked_content={"username": "phoenix-user", "password": "phoenix-password"},
+    )
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data={
+            "database": "phoenix",
+            "endpoints": "postgresql:5432",
+            "secret-user": secret.id,
+        },
+    )
+    state_in = testing.State(containers={container_in}, relations={relation}, secrets={secret})
+
+    # Act:
+    state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
+
+    # Assert:
+    container_out = state_out.get_container(container_in.name)
+    plan = container_out.plan
+    service = plan.services[SERVICE_NAME]
+    assert service.environment["PHOENIX_SQL_DATABASE_URL"] == (
+        "postgresql://phoenix-user:phoenix-password@postgresql:5432/phoenix"
+    )
+
+
+def test_database_relation_broken_removes_environment():
+    """Test that removing the database relation drops PHOENIX_SQL_DATABASE_URL."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    app_relation_data = {
+        "database": "phoenix",
+        "endpoints": "postgresql:5432",
+        "username": "phoenix-user",
+        "password": "phoenix-password",
+    }
+    relation = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data=app_relation_data,
+    )
+    state_in = testing.State(containers={container_in}, relations={relation})
+
+    # Act — first make sure the URL is set while the relation is up:
+    state_when_joined = ctx.run(ctx.on.relation_changed(relation), state_in)
+    plan_when_joined = state_when_joined.get_container(container_in.name).plan
+    assert plan_when_joined.services[SERVICE_NAME].environment["PHOENIX_SQL_DATABASE_URL"] == (
+        "postgresql://phoenix-user:phoenix-password@postgresql:5432/phoenix"
+    )
+
+    # Act — then break the relation:
+    state_out = ctx.run(ctx.on.relation_broken(relation), state_in)
+
+    # Assert:
+    container_out = state_out.get_container(container_in.name)
+    plan = container_out.plan
+    service = plan.services[SERVICE_NAME]
+    assert service.environment["PHOENIX_PORT"] == str(PHOENIX_PORT)
     assert "PHOENIX_SQL_DATABASE_URL" not in service.environment

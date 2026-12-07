@@ -2,9 +2,10 @@
 # See LICENSE file for licensing details.
 #
 # This workflow reuses Canonical's operator-workflows integration test workflow:
-# it builds the rock (rock/) and the charm, pushes the rock image to GHCR
-# (ghcr.io/<owner>/phoenix), and runs the tox "integration" target against a
-# microk8s cluster with the built charm and image.
+# it builds the rock (rock/) and the charm, uploads the rock image (to GHCR for
+# pull requests from this repository, or as an action artifact for forks), and
+# runs the tox "integration" target against a microk8s cluster with the built
+# charm and image.
 
 name: Integration tests
 
@@ -23,5 +24,10 @@ jobs:
     secrets: inherit
     with:
       working-directory: .
-      upload-image: registry
+      # The charm requires Juju >= 3.6 (see charmcraft.yaml), but the reusable
+      # workflow defaults to 2.9/stable. Pin a compatible Juju channel.
+      juju-channel: 3.6/stable
+      # Leave `upload-image` unset so the reusable workflow keeps its fork-aware
+      # default: 'artifact' for fork pull requests (whose GITHUB_TOKEN cannot
+      # write packages to this repository's GHCR) and 'registry' otherwise.
       with-uv: true

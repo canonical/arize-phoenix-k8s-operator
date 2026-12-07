@@ -32,9 +32,10 @@ evaluation, and troubleshooting.
 The repository reuses Canonical's `operator-workflows` reusable workflows:
 
 - `test.yaml` — lint, static analysis and unit tests on every pull request.
-- `integration_test.yaml` — builds the rock and charm, pushes the rock image
-  to GHCR (`ghcr.io/<owner>/phoenix`), deploys to microk8s, and runs the
-  integration tests (which relate the charm to `postgresql-k8s`).
+- `integration_test.yaml` — builds the rock and charm, uploads the rock image
+  (to GHCR for pull requests from this repository, or as an action artifact for
+  fork pull requests), deploys to microk8s, and runs the integration tests
+  (which relate the charm to `postgresql-k8s`).
 - `publish_charm.yaml` — on push to `main`, builds the rock, pushes it to
   GHCR, and publishes the charm plus the `phoenix-image` OCI resource to
   Charmhub. Requires a `CHARMHUB_TOKEN` secret.
