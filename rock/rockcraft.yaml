@@ -65,3 +65,14 @@ parts:
         prime:
         - app/pyproject.toml
         - app/uv.lock
+
+    # arize-phoenix pulls in numpy and pandas, which need the C and C++ standard
+    # libraries (libstdc++, libgomp, libgcc). Those are not part of the minimal
+    # bare-base runtime staged by the fastapi-framework extension, so stage the
+    # chisel slices here, or the workload crashes at import time.
+    system-libs:
+        plugin: nil
+        stage-packages:
+        - libstdc++6_libs
+        - libgomp1_libs
+        - libgcc-s1_libs
