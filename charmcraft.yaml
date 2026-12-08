@@ -49,6 +49,67 @@ config:
       default: 6006
       type: int
 
+    phoenix-secret:
+      description: |
+        A long string (ideally >= 32 characters, a good mix of characters and
+        numbers) that Phoenix uses to sign JWTs and API keys for the deployment.
+        If unset, the charm generates one and keeps it in a Juju secret. Changing
+        this value invalidates all previously issued tokens and API keys.
+      type: string
+
+    phoenix-public-url:
+      description: |
+        The external URL (origin) at which Phoenix is reachable, e.g.
+        https://phoenix.example.com. Required when an `oauth` relation is active:
+        the charm derives the OAuth2 redirect URI and CSRF trusted origin from it.
+        Use an HTTPS URL served by ingress.
+      type: string
+
+    oauth2-idp-display-name:
+      description: |
+        Display name for the OpenID Connect identity provider shown on the
+        Phoenix login page.
+      default: Single Sign-On
+      type: string
+
+    oauth2-allow-signup:
+      description: |
+        Whether new users may self-register by signing in through the OAuth2
+        provider for the first time. When false (default), only users already
+        provisioned as Phoenix accounts can sign in. Restrict who can sign up to
+        your organization (e.g. @canonical.com) at the identity provider.
+      default: false
+      type: boolean
+
+    oauth2-auto-login:
+      description: |
+        Automatically redirect to the identity provider login page, skipping the
+        Phoenix login screen (single sign-on).
+      default: true
+      type: boolean
+
+    oauth2-allowed-groups:
+      description: |
+        Optional comma-separated list of identity-provider groups permitted to
+        sign in. Requires the provider to surface a `groups` claim, and enables
+        group-based access control. Both this and the group claim are required
+        for access control to take effect.
+      type: string
+
+    oauth2-role-attribute-path:
+      description: |
+        Optional JMESPath expression that extracts a role claim from the identity
+        provider (e.g. `role`). Used with oauth2-role-mapping to assign Phoenix
+        roles automatically.
+      type: string
+
+    oauth2-role-mapping:
+      description: |
+        Optional mapping of identity-provider roles to Phoenix roles, e.g.
+        `Owner:ADMIN,Developer:MEMBER,Guest:VIEWER`. Phoenix roles are
+        ADMIN, MEMBER, and VIEWER.
+      type: string
+
 # (Optional) Actions that an operator can run against a unit.
 # More information on this section at:
 # https://canonical.com/juju/docs/charmcraft/stable/reference/files/charmcraft-yaml-file/#actions
@@ -92,3 +153,6 @@ storage:
 requires:
   postgresql:
     interface: postgresql_client
+  oauth:
+    interface: oauth
+    limit: 1

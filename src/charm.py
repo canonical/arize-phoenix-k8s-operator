@@ -5,6 +5,7 @@
 """Charm the Arize Phoenix workload."""
 
 import logging
+import secrets
 import time
 from collections.abc import Mapping
 from urllib.parse import quote
@@ -13,6 +14,12 @@ import ops
 
 # A standalone module for workload-specific logic (no charming concerns):
 import arize_phoenix
+
+# The `oauth` relation serves an OpenID Connect identity provider (mirroring the
+# Charmed Superset operator's Google authn/authz). An
+# `oauth-external-idp-integrator` charm relates here and exchanges the client
+# registration, publishing the OAuth2 client credentials and the issuer.
+from relations.oauth import OAUTH_SCOPE, ClientConfigError, OAuthRelation
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +46,42 @@ SECRET_USER_FIELD = "secret-user"
 RUNTIME_LAYER_NAME = "phoenix"
 
 CONFIG_PORT_KEY = "phoenix-port"
+# OAuth2 / single sign-on configuration.
+CONFIG_PHOENIX_SECRET = "phoenix-secret"
+CONFIG_PUBLIC_URL = "phoenix-public-url"
+CONFIG_IDP_DISPLAY = "oauth2-idp-display-name"
+CONFIG_ALLOW_SIGNUP = "oauth2-allow-signup"
+CONFIG_AUTO_LOGIN = "oauth2-auto-login"
+CONFIG_ALLOWED_GROUPS = "oauth2-allowed-groups"
+CONFIG_ROLE_ATTR = "oauth2-role-attribute-path"
+CONFIG_ROLE_MAPPING = "oauth2-role-mapping"
+# Phoenix keys all OAuth2 IDP settings by an arbitrary provider identifier: the
+# workload reads `PHOENIX_OAUTH2_<IDP>_*`. We register the related provider under
+# the identifier "sso" and give it a human-friendly display name via config.
+OAUTH_IDP = "sso"
+# A Juju secret owned by the charm that holds the PHOENIX_SECRET (JWT signing)
+# value, generated once and rotated on demand.
+PHOENIX_SECRET_LABEL = "phoenix-secret"
+# Environment variables the charm manages for Phoenix authentication. Dropped
+# all at once so a departed or half-configured `oauth` relation never leaves a
+# stale variable behind.
+PHOENIX_OAUTH2_PREFIX = f"PHOENIX_OAUTH2_{OAUTH_IDP.upper()}"
+AUTH_ENV_KEYS = (
+    "PHOENIX_ENABLE_AUTH",
+    "PHOENIX_SECRET",
+    "PHOENIX_CSRF_TRUSTED_ORIGINS",
+    f"{PHOENIX_OAUTH2_PREFIX}_CLIENT_ID",
+    f"{PHOENIX_OAUTH2_PREFIX}_CLIENT_SECRET",
+    f"{PHOENIX_OAUTH2_PREFIX}_OIDC_CONFIG_URL",
+    f"{PHOENIX_OAUTH2_PREFIX}_DISPLAY_NAME",
+    f"{PHOENIX_OAUTH2_PREFIX}_ALLOW_SIGN_UP",
+    f"{PHOENIX_OAUTH2_PREFIX}_AUTO_LOGIN",
+    f"{PHOENIX_OAUTH2_PREFIX}_SCOPES",
+    f"{PHOENIX_OAUTH2_PREFIX}_GROUPS_ATTRIBUTE_PATH",
+    f"{PHOENIX_OAUTH2_PREFIX}_ALLOWED_GROUPS",
+    f"{PHOENIX_OAUTH2_PREFIX}_ROLE_ATTRIBUTE_PATH",
+    f"{PHOENIX_OAUTH2_PREFIX}_ROLE_MAPPING",
+)
 # Fallback command/startup used before the rock's plan is visible (normally the
 # plan is always available when we connect to Pebble).
 DEFAULT_SERVICE_COMMAND = "/bin/python3 -m phoenix.server.main serve"
@@ -68,6 +111,9 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             self.on[DATABASE_RELATION].relation_broken, self._on_database_broken
         )
         self.framework.observe(self.on.secret_changed, self._on_secret_changed)
+        # The OAuth relation registers the charm as an OAuth2/OIDC client with an
+        # identity provider and reconciles through the same _reconcile entry point.
+        self.oauth = OAuthRelation(self)
         self.container = self.unit.get_container(CONTAINER_NAME)
 
     def _port(self) -> int:
@@ -91,6 +137,9 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             environment["PHOENIX_SQL_DATABASE_URL"] = db_url
         else:
             environment.pop("PHOENIX_SQL_DATABASE_URL", None)
+        # Authentication and OAuth2 identity-provider settings. Applied after the
+        # database URL so a ready relation owns these variables.
+        self._apply_auth_environment(environment)
         return {
             "services": {
                 SERVICE_NAME: {
@@ -124,6 +173,12 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         """Handle pebble-ready event."""
         self.unit.status = ops.MaintenanceStatus("starting Phoenix workload")
         self._reconcile_ports()
+        if not self._publish_oauth_client_config():
+            return
+        reason = self._oauth_blocked_reason()
+        if reason:
+            self.unit.status = ops.BlockedStatus(reason)
+            return
         self.container.add_layer(RUNTIME_LAYER_NAME, self._pebble_layer(), combine=True)
         self.container.replan()  # Starts the service (startup is enabled in the rock layer).
         self.wait_for_ready()
@@ -170,18 +225,135 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         self._reconcile()
 
     def _on_secret_changed(self, event: ops.SecretChangedEvent) -> None:
-        """Handle secret-changed — refresh the DB connection when credentials rotate.
+        """Handle secret-changed — refresh settings when credentials rotate.
 
         PostgreSQL may rotate a password in the ``secret-user`` secret without
-        triggering a relation-changed event. Re-plan so Phoenix picks up the new
-        credentials.
+        triggering a relation-changed event, and the charm's own ``phoenix-secret``
+        may be rotated by an operator. Re-plan so Phoenix picks up the new values.
         """
-        for relation in self.model.relations[DATABASE_RELATION]:
-            if relation.app is None:
-                continue
-            if relation.data[relation.app].get(SECRET_USER_FIELD) == event.secret.id:
-                self._reconcile()
-                return
+        self._reconcile()
+
+    def _publish_oauth_client_config(self) -> bool:
+        """Publish the OAuth client registration; block on an invalid one.
+
+        Returns:
+            True when the registration published (or had nothing to publish),
+            False when the client configuration was rejected and the unit was
+            left blocked.
+        """
+        try:
+            self.oauth.publish_client_config()
+        except ClientConfigError as exc:
+            logger.error("Invalid OAuth client configuration: %s", exc)
+            self.unit.status = ops.BlockedStatus("invalid OAuth client configuration")
+            return False
+        return True
+
+    def _oauth_scope(self) -> str:
+        """Return the OAuth2 scopes requested from the identity provider."""
+        scope = OAUTH_SCOPE
+        if self.config.get(CONFIG_ALLOWED_GROUPS):
+            # Phoenix needs the provider to surface a `groups` claim to enforce
+            # group-based access control.
+            scope += " groups"
+        return scope
+
+    def _oauth_blocked_reason(self) -> str | None:
+        """Return a blocking status message, or None when OAuth can proceed.
+
+        An active `oauth` relation requires a resolvable public URL to build the
+        redirect URI and the CSRF trusted origin (Phoenix needs those before it
+        can serve OAuth logins).
+        """
+        if not self.oauth.is_related():
+            return None
+        if not self._public_url():
+            return "OAuth requires an HTTPS public URL (set phoenix-public-url)"
+        return None
+
+    def _public_url(self) -> str | None:
+        """Return the configured external origin (trailing slash stripped)."""
+        url = self.config.get(CONFIG_PUBLIC_URL)
+        if not url:
+            return None
+        return str(url).rstrip("/")
+
+    def _apply_auth_environment(self, environment: dict[str, str]) -> None:
+        """Add or drop the Phoenix authentication/OAuth2 environment variables.
+
+        Auth-related variables are removed first, so a departed or half-configured
+        `oauth` relation never leaves stale settings merged back in. Phoenix only
+        runs with authentication enabled once the provider has published complete
+        credentials and a signing secret is available.
+        """
+        for key in AUTH_ENV_KEYS:
+            environment.pop(key, None)
+        provider = self.oauth.provider_info()
+        if provider is None:
+            return
+        secret = self._phoenix_secret_value()
+        if not secret:
+            return
+        client_id = provider.client_id
+        client_secret = provider.client_secret
+        if not (client_id and client_secret):
+            # The registration is not complete yet; Phoenix stays unauthenticated.
+            return
+        environment["PHOENIX_ENABLE_AUTH"] = "True"
+        environment["PHOENIX_SECRET"] = secret
+        p = PHOENIX_OAUTH2_PREFIX
+        environment[f"{p}_CLIENT_ID"] = client_id
+        environment[f"{p}_CLIENT_SECRET"] = client_secret
+        environment[f"{p}_OIDC_CONFIG_URL"] = (
+            f"{provider.issuer_url}/.well-known/openid-configuration"
+        )
+        environment[f"{p}_DISPLAY_NAME"] = str(
+            self.config.get(CONFIG_IDP_DISPLAY) or "Single Sign-On"
+        )
+        environment[f"{p}_ALLOW_SIGN_UP"] = (
+            "True" if self.config.get(CONFIG_ALLOW_SIGNUP) else "False"
+        )
+        environment[f"{p}_AUTO_LOGIN"] = "True" if self.config.get(CONFIG_AUTO_LOGIN) else "False"
+        groups = self.config.get(CONFIG_ALLOWED_GROUPS)
+        if groups:
+            environment[f"{p}_SCOPES"] = "groups"
+            environment[f"{p}_GROUPS_ATTRIBUTE_PATH"] = "groups"
+            environment[f"{p}_ALLOWED_GROUPS"] = str(groups)
+        role_path = self.config.get(CONFIG_ROLE_ATTR)
+        if role_path:
+            environment[f"{p}_ROLE_ATTRIBUTE_PATH"] = str(role_path)
+            role_mapping = self.config.get(CONFIG_ROLE_MAPPING)
+            if role_mapping:
+                environment[f"{p}_ROLE_MAPPING"] = str(role_mapping)
+        public_url = self._public_url()
+        if public_url:
+            environment["PHOENIX_CSRF_TRUSTED_ORIGINS"] = public_url
+
+    def _phoenix_secret_value(self) -> str | None:
+        """Return the PHOENIX_SECRET value, creating it when missing.
+
+        Prefers an operator-provided `phoenix-secret` config value. Otherwise the
+        charm generates one and keeps it in a Juju secret so it stays stable across
+        restarts and can be rotated by updating the secret.
+        """
+        configured = self.config.get(CONFIG_PHOENIX_SECRET)
+        if configured:
+            return str(configured)
+        try:
+            secret = self.model.get_secret(label=PHOENIX_SECRET_LABEL)
+        except ops.SecretNotFoundError:
+            secret = None
+        if secret is not None:
+            return secret.get_content().get("secret")
+        if not self.unit.is_leader():
+            return None
+        value = secrets.token_urlsafe(48)
+        self.app.add_secret(
+            {"secret": value},
+            label=PHOENIX_SECRET_LABEL,
+            description="Phoenix JWT signing secret (PHOENIX_SECRET)",
+        )
+        return value
 
     def _request_database(self, relation: ops.Relation) -> None:
         """Request a database by writing its name into the relation databag.
@@ -205,6 +377,12 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             return
         self.unit.status = ops.MaintenanceStatus("reconfiguring Phoenix workload")
         self._reconcile_ports()
+        if not self._publish_oauth_client_config():
+            return
+        reason = self._oauth_blocked_reason()
+        if reason:
+            self.unit.status = ops.BlockedStatus(reason)
+            return
         self.container.add_layer(
             RUNTIME_LAYER_NAME,
             self._pebble_layer(),

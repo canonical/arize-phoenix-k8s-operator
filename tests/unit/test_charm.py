@@ -3,6 +3,8 @@
 #
 # To learn more about testing, see https://canonical.com/juju/docs/ops/latest/explanation/testing/
 
+import json
+
 import ops
 import pytest
 from ops import testing
@@ -62,6 +64,48 @@ def make_container(check_status: ops.pebble.CheckStatus) -> testing.Container:
         service_statuses={SERVICE_NAME: ops.pebble.ServiceStatus.ACTIVE},
         check_infos={check_in},
     )
+
+
+# The `oauth` interface (charmlibs.interfaces.oauth) requires the provider to
+# publish its discovery endpoints up front and to deliver the client credentials
+# later (client secret in a Juju Secret referenced by client_secret_id).
+OAUTH_CLIENT_SECRET = "google-client-secret"
+OAUTH_CLIENT_SECRET_ID = "secret:oauth-client-secret"
+OAUTH_PROVIDER_ENDPOINTS = {
+    "issuer_url": "https://accounts.google.com",
+    "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+    "token_endpoint": "https://oauth2.googleapis.com/token",
+    "introspection_endpoint": "https://oauth2.googleapis.com/tokeninfo",
+    "userinfo_endpoint": "https://openidconnect.googleapis.com/v1/userinfo",
+    "jwks_endpoint": "https://www.googleapis.com/oauth2/v3/certs",
+    "scope": "openid email profile",
+}
+
+
+def make_oauth_relation(ready: bool = True) -> testing.Relation:
+    """Build an `oauth` relation, populated like an identity provider would."""
+    remote_app_data = dict(OAUTH_PROVIDER_ENDPOINTS)
+    if ready:
+        remote_app_data["client_id"] = "google-client-id"
+        remote_app_data["client_secret_id"] = OAUTH_CLIENT_SECRET_ID
+    return testing.Relation(
+        endpoint="oauth",
+        interface="oauth",
+        remote_app_data=remote_app_data,
+    )
+
+
+def make_oauth_secret() -> testing.Secret:
+    """Build the Juju Secret that carries the provider's client secret."""
+    return testing.Secret(
+        id=OAUTH_CLIENT_SECRET_ID,
+        tracked_content={"secret": OAUTH_CLIENT_SECRET},
+    )
+
+
+def oauth_env_prefix() -> str:
+    """Return the env-var prefix Phoenix uses for the configured OAuth2 provider."""
+    return "PHOENIX_OAUTH2_SSO"
 
 
 def test_pebble_ready():
@@ -467,3 +511,174 @@ def test_secret_changed_refreshes_database_credentials():
     assert plan.services[SERVICE_NAME].environment["PHOENIX_SQL_DATABASE_URL"] == (
         "postgresql://phoenix-user:new%40password@postgresql:5432/phoenix"
     )
+
+
+def test_oauth_relation_sets_auth_environment():
+    """A ready oauth relation plus a public URL enables Phoenix auth with OAuth."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = make_oauth_relation()
+    secret = make_oauth_secret()
+    state_in = testing.State(
+        containers={container_in},
+        relations={relation},
+        secrets={secret},
+        leader=True,
+        config={"phoenix-public-url": "https://phoenix.example.com"},
+    )
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    plan = state_out.get_container(container_in.name).plan
+    env = plan.services[SERVICE_NAME].environment
+    p = oauth_env_prefix()
+    assert env["PHOENIX_ENABLE_AUTH"] == "True"
+    # A strong signing secret is generated and persisted for the deployment.
+    assert len(env["PHOENIX_SECRET"]) >= 32
+    assert env[f"{p}_CLIENT_ID"] == "google-client-id"
+    assert env[f"{p}_CLIENT_SECRET"] == "google-client-secret"
+    assert env[f"{p}_OIDC_CONFIG_URL"] == (
+        "https://accounts.google.com/.well-known/openid-configuration"
+    )
+    assert env[f"{p}_DISPLAY_NAME"] == "Single Sign-On"
+    assert env[f"{p}_ALLOW_SIGN_UP"] == "False"
+    assert env[f"{p}_AUTO_LOGIN"] == "True"
+    assert env["PHOENIX_CSRF_TRUSTED_ORIGINS"] == "https://phoenix.example.com"
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_oauth_relation_without_public_url_blocks():
+    """An oauth relation without a public URL leaves the unit blocked."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = make_oauth_relation()
+    state_in = testing.State(containers={container_in}, relations={relation})
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    assert state_out.unit_status == testing.BlockedStatus(
+        "OAuth requires an HTTPS public URL (set phoenix-public-url)"
+    )
+
+
+def test_oauth_relation_not_ready_no_auth_environment():
+    """A relation that has not yet published credentials does not enable auth."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = make_oauth_relation(ready=False)
+    state_in = testing.State(
+        containers={container_in},
+        relations={relation},
+        config={"phoenix-public-url": "https://phoenix.example.com"},
+    )
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    plan = state_out.get_container(container_in.name).plan
+    env = plan.services[SERVICE_NAME].environment
+    assert "PHOENIX_ENABLE_AUTH" not in env
+    p = oauth_env_prefix()
+    assert f"{p}_CLIENT_ID" not in env
+
+
+def test_oauth_relation_publishes_redirect_uri():
+    """The charm publishes its OAuth request once a public URL is configured."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = make_oauth_relation()
+    secret = make_oauth_secret()
+    state_in = testing.State(
+        containers={container_in},
+        relations={relation},
+        secrets={secret},
+        leader=True,
+        config={"phoenix-public-url": "https://phoenix.example.com"},
+    )
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    relation_out = state_out.get_relations("oauth")[0]
+    assert relation_out.local_app_data["redirect_uri"] == (
+        "https://phoenix.example.com/oauth-authorized/oidc"
+    )
+    assert json.loads(relation_out.local_app_data["grant_types"]) == ["authorization_code"]
+    assert "openid email profile" in relation_out.local_app_data["scope"]
+    # The requirer schema also demands these fields.
+    assert json.loads(relation_out.local_app_data["audience"]) == []
+    assert relation_out.local_app_data["token_endpoint_auth_method"] == "client_secret_basic"
+
+
+def test_oauth_broken_removes_auth_environment():
+    """Breaking the oauth relation drops the auth environment variables."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = make_oauth_relation()
+    secret = make_oauth_secret()
+    state_in = testing.State(
+        containers={container_in},
+        relations={relation},
+        secrets={secret},
+        leader=True,
+        config={"phoenix-public-url": "https://phoenix.example.com"},
+    )
+    state_ready = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+    relation_ready = state_ready.get_relations("oauth")[0]
+
+    # Act:
+    state_out = ctx.run(ctx.on.relation_broken(relation_ready), state_ready)
+
+    # Assert:
+    plan = state_out.get_container(container_in.name).plan
+    env = plan.services[SERVICE_NAME].environment
+    assert "PHOENIX_ENABLE_AUTH" not in env
+    p = oauth_env_prefix()
+    assert f"{p}_CLIENT_ID" not in env
+    assert "PHOENIX_CSRF_TRUSTED_ORIGINS" not in env
+    # Non-auth settings are untouched.
+    assert env["PHOENIX_PORT"] == str(PHOENIX_PORT)
+
+
+def test_oauth_allowed_groups_sets_group_env():
+    """Configuring allowed groups adds the group-scoping environment variables."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = make_oauth_relation()
+    secret = make_oauth_secret()
+    state_in = testing.State(
+        containers={container_in},
+        relations={relation},
+        secrets={secret},
+        leader=True,
+        config={
+            "phoenix-public-url": "https://phoenix.example.com",
+            "oauth2-allowed-groups": "engineering,platform-team",
+        },
+    )
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    plan = state_out.get_container(container_in.name).plan
+    env = plan.services[SERVICE_NAME].environment
+    p = oauth_env_prefix()
+    assert env[f"{p}_ALLOWED_GROUPS"] == "engineering,platform-team"
+    assert env[f"{p}_GROUPS_ATTRIBUTE_PATH"] == "groups"
+    assert env[f"{p}_SCOPES"] == "groups"
+    # The group scope is part of the published OAuth request.
+    relation_out = state_out.get_relations("oauth")[0]
+    assert "groups" in relation_out.local_app_data["scope"]

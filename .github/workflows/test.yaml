@@ -20,6 +20,7 @@ jobs:
     with:
       # tox envs use the uv-venv-lock-runner provided by the tox-uv plugin.
       with-uv: true
-      # This charm does not use Charmhub charm libraries yet, so skip the
-      # check-libraries job (which would otherwise require CHARMHUB_TOKEN).
+      # OAuth interface code comes from the `charmlibs-interfaces-oauth` PyPI
+      # package (not a Charmhub charm library), so there are no charm-libs to
+      # check and the check-libraries job would only require CHARMHUB_TOKEN.
       require-check-lib: false
