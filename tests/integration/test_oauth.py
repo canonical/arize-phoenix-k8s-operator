@@ -5,15 +5,15 @@
 # pytest-jubilant gives this module its own Juju model, so the deployment here
 # (charm + oauth-external-idp-integrator) does not overlap with test_charm.py.
 #
-# Following the Charmed Superset operator's OAuth tests: the charm registers
+# Following the Charmed Superset operator's OAuth tests, the charm registers
 # itself as an OAuth2/OIDC client with a stub identity provider over the `oauth`
-# relation, and the relation is refused until a public (HTTPS) URL exists. The
+# relation, and the relation is refused until an HTTPS public URL exists. The
 # precise workload environment mapping is covered in the unit tests; here we
-# verify the charm/provreal handshake in a cluster.
+# verify the charm/provider handshake in a cluster.
 
 import json
 import logging
-import pathlib
+import re
 
 import jubilant
 import pytest
@@ -27,6 +27,17 @@ OAUTH_CHANNEL = "latest/edge"
 PHOENIX_PORT = 6006
 PUBLIC_URL = "https://phoenix.example.com"
 JUJU_WAIT_TIMEOUT = 1200
+
+# The charm registers the related identity provider under the identifier "sso" (the
+# PHOENIX_OAUTH2_SSO_* environment variables). Phoenix renders the resolved auth
+# config into the HTML shell's `window.Config` script: `authenticationEnabled` and
+# `oAuth2Idps` are injected there. Parsing those is authoritative — probing an HTTP
+# status is not, because the `/oauth2/{idp}/login` route redirects both when an IdP
+# is configured (to the IdP) and when it is not but authentication is on (to the
+# local login page, since the rock binds a non-loopback host).
+OAUTH_IDP = "sso"
+_AUTH_ENABLED_RE = re.compile(r'authenticationEnabled:\s*Boolean\("([^"]*)" == "True"\)')
+_OAUTH2_IDPS_RE = re.compile(r"oAuth2Idps:\s*(\[.*?\])\s*,")
 
 # Dummy Google-style OIDC endpoints (same shape the Superset tests use). The
 # integrator passes them straight through; nothing here performs a real OAuth
@@ -59,7 +70,7 @@ def _phoenix_url(status: jubilant.Status) -> str | None:
 
 
 def _is_blocked(status: jubilant.Status) -> bool:
-    """Whether the charm reports the OAuth block pending a public URL."""
+    """Whether the charm reports the OAuth block pending an HTTPS public URL."""
     app = status.apps.get(APP_NAME)
     if app is None:
         return False
@@ -67,37 +78,44 @@ def _is_blocked(status: jubilant.Status) -> bool:
     return info.current == "blocked" and BLOCKED_SUBSTRING in info.message
 
 
-def _is_active_and_auth_on(status: jubilant.Status) -> bool:
-    """Whether the charm is active and Phoenix is serving with auth enabled.
-
-    With authentication on, Phoenix redirects unauthenticated visitors to a login
-    flow instead of serving the dashboard, so the root returns a non-200 status.
-    """
-    if not jubilant.all_active(status, APP_NAME):
-        return False
+def _root_config(status: jubilant.Status) -> tuple[bool, list[str]] | None:
+    """Return (authentication_enabled, oauth2_idp_names) from the rendered shell."""
     url = _phoenix_url(status)
     if url is None:
-        return False
+        return None
     try:
-        response = requests.get(url, allow_redirects=False, timeout=10)
-        return response.status_code != 200
+        text = requests.get(url, timeout=10).text
     except requests.ConnectionError:
         # Workload may be mid-restart; keep polling.
+        return None
+    idps_match = _OAUTH2_IDPS_RE.search(text)
+    if idps_match is None:
+        return None
+    try:
+        idps = json.loads(idps_match.group(1))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(idps, list):
+        return None
+    auth_match = _AUTH_ENABLED_RE.search(text)
+    auth_enabled = auth_match is not None and auth_match.group(1) == "True"
+    return auth_enabled, [idp.get("name") for idp in idps]
+
+
+def _is_active_and_auth_on(status: jubilant.Status) -> bool:
+    """Whether the charm is active and Phoenix has the OAuth provider configured."""
+    if not jubilant.all_active(status, APP_NAME):
         return False
+    config = _root_config(status)
+    return config is not None and config[0] and OAUTH_IDP in config[1]
 
 
 def _is_active_and_auth_off(status: jubilant.Status) -> bool:
-    """Whether the charm is active and Phoenix serves the dashboard unauthenticated."""
+    """Whether the charm is active and Phoenix no longer has an OAuth provider."""
     if not jubilant.all_active(status, APP_NAME):
         return False
-    url = _phoenix_url(status)
-    if url is None:
-        return False
-    try:
-        response = requests.get(url, allow_redirects=False, timeout=10)
-        return response.status_code == 200
-    except requests.ConnectionError:
-        return False
+    config = _root_config(status)
+    return config is not None and OAUTH_IDP not in config[1]
 
 
 def _published_client_data(juju: jubilant.Juju) -> dict[str, str] | None:
@@ -117,13 +135,14 @@ def _published_client_data(juju: jubilant.Juju) -> dict[str, str] | None:
 def app_fixture(
     request: pytest.FixtureRequest,
     juju: jubilant.Juju,
-    charm_path: pathlib.Path,
-    resource_images: dict[str, str],
 ):
     """Deploy the charm and an OAuth identity provider, and relate them.
 
     The `oauth` relation is created *before* a `phoenix-public-url` is configured so
     the blocked state is observable (see test_oauth_blocks_without_public_url).
+
+    The integrator stays `blocked` ("Missing client relation") until it is
+    related, so it is not waited into active before relating.
     """
     juju.wait_timeout = JUJU_WAIT_TIMEOUT
 
@@ -133,6 +152,11 @@ def app_fixture(
         yield APP_NAME
         return
 
+    # Resolved here (not as fixture arguments) so the reuse path above does not
+    # require build artifacts such as a local .charm file.
+    charm_path = request.getfixturevalue("charm_path")
+    resource_images = request.getfixturevalue("resource_images")
+
     juju.deploy(charm_path, app=APP_NAME, resources=resource_images)
     juju.wait(
         lambda status: jubilant.all_active(status, APP_NAME),
@@ -140,19 +164,13 @@ def app_fixture(
     )
 
     juju.deploy(OAUTH_APP, channel=OAUTH_CHANNEL, config=OAUTH_STUB_CONFIG)
-    juju.wait(
-        lambda status: jubilant.all_active(status, OAUTH_APP),
-        timeout=JUJU_WAIT_TIMEOUT,
-    )
-
-    # Relate without a public URL so the block path is exercised first.
     juju.integrate(f"{APP_NAME}:oauth", f"{OAUTH_APP}:oauth")
 
     yield APP_NAME
 
 
 def test_oauth_blocks_without_public_url(app: str, juju: jubilant.Juju):
-    """An oauth relation without a public URL leaves the charm blocked."""
+    """An oauth relation without an HTTPS public URL leaves the charm blocked."""
     juju.wait(_is_blocked, timeout=JUJU_WAIT_TIMEOUT)
     assert _is_blocked(juju.status())
 
@@ -160,22 +178,23 @@ def test_oauth_blocks_without_public_url(app: str, juju: jubilant.Juju):
 def test_oauth_becomes_active_and_registers_client(app: str, juju: jubilant.Juju):
     """Setting a public URL lets the charm register with the provider and start auth."""
     juju.config(app, {"phoenix-public-url": PUBLIC_URL})
-    # Poll until Phoenix is actually serving behind authentication, not merely
+    # Poll until Phoenix is actually serving the OAuth2 login flow, not merely
     # "active", so we don't win a race before the provider answers.
     juju.wait(_is_active_and_auth_on, timeout=JUJU_WAIT_TIMEOUT)
     assert _is_active_and_auth_on(juju.status())
 
-    # The charm publishes its callback and scopes to the provider (and only the
-    # leader writes the databag, but every peer sees the same application data).
+    # The charm publishes its callback and scopes to the provider. Only the
+    # leader writes the databag, but every peer sees the same application data.
     data = _published_client_data(juju)
     assert data is not None, "the charm did not publish a client registration"
-    assert data["redirect_uri"] == f"{PUBLIC_URL}/oauth-authorized/oidc"
+    assert data["redirect_uri"] == f"{PUBLIC_URL}/oauth2/sso/tokens"
     assert "openid email profile" in data["scope"]
     assert json.loads(data["grant_types"]) == ["authorization_code"]
 
 
 def test_oauth_disable_returns_to_open(app: str, juju: jubilant.Juju):
-    """Removing the oauth relation drops auth and serves the dashboard again."""
+    """Removing the oauth relation drops auth and its login flow again."""
     juju.remove_relation(APP_NAME, OAUTH_APP)
     juju.wait(_is_active_and_auth_off, timeout=JUJU_WAIT_TIMEOUT)
     assert _is_active_and_auth_off(juju.status())
+    assert _published_client_data(juju) is None

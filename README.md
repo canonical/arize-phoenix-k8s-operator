@@ -101,12 +101,12 @@ Prerequisites:
 
 - Phoenix is served over HTTPS on a stable hostname (for example behind
   ingress), set as the `phoenix-public-url` config option. This is required, not
-  advisory: the charm derives the OAuth2 callback URI and the `PHOENIX_SECRET`
-  signing settings from it, and blocks with `OAuth requires an HTTPS public URL`
-  if an `oauth` relation is active without one.
+  advisory: the charm derives the OAuth2 callback URI, the CSRF trusted origin
+  and the workload's `PHOENIX_ROOT_URL` from it, and blocks with `OAuth requires
+  an HTTPS public URL` if an `oauth` relation is active without one.
 - An OIDC provider (Google Workspace) on which you have registered a client
   application using the authorization code flow, with the redirect URI
-  `https://<YOUR_HOSTNAME>/oauth-authorized/oidc`.
+  `https://<YOUR_HOSTNAME>/oauth2/sso/tokens`.
 
 Enable single sign-on:
 

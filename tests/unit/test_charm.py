@@ -427,7 +427,8 @@ def test_database_relation_broken_removes_environment():
     )
 
     # Act — then break the relation:
-    state_out = ctx.run(ctx.on.relation_broken(relation), state_in)
+    relation_joined = state_when_joined.get_relations(DATABASE_RELATION)[0]
+    state_out = ctx.run(ctx.on.relation_broken(relation_joined), state_when_joined)
 
     # Assert:
     container_out = state_out.get_container(container_in.name)
@@ -547,6 +548,7 @@ def test_oauth_relation_sets_auth_environment():
     assert env[f"{p}_ALLOW_SIGN_UP"] == "False"
     assert env[f"{p}_AUTO_LOGIN"] == "True"
     assert env["PHOENIX_CSRF_TRUSTED_ORIGINS"] == "https://phoenix.example.com"
+    assert env["PHOENIX_ROOT_URL"] == "https://phoenix.example.com"
     assert state_out.unit_status == testing.ActiveStatus()
 
 
@@ -567,6 +569,27 @@ def test_oauth_relation_without_public_url_blocks():
     )
 
 
+def test_oauth_blocks_on_http_public_url():
+    """An oauth relation with an HTTP (not HTTPS) public URL leaves the unit blocked."""
+    # Arrange:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    relation = make_oauth_relation()
+    state_in = testing.State(
+        containers={container_in},
+        relations={relation},
+        config={"phoenix-public-url": "http://phoenix.example.com"},
+    )
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    assert state_out.unit_status == testing.BlockedStatus(
+        "OAuth requires an HTTPS public URL (set phoenix-public-url)"
+    )
+
+
 def test_oauth_relation_not_ready_no_auth_environment():
     """A relation that has not yet published credentials does not enable auth."""
     # Arrange:
@@ -576,6 +599,7 @@ def test_oauth_relation_not_ready_no_auth_environment():
     state_in = testing.State(
         containers={container_in},
         relations={relation},
+        leader=True,
         config={"phoenix-public-url": "https://phoenix.example.com"},
     )
 
@@ -588,6 +612,8 @@ def test_oauth_relation_not_ready_no_auth_environment():
     assert "PHOENIX_ENABLE_AUTH" not in env
     p = oauth_env_prefix()
     assert f"{p}_CLIENT_ID" not in env
+    # The signing secret is applied independently of OAuth readiness.
+    assert "PHOENIX_SECRET" in env
 
 
 def test_oauth_relation_publishes_redirect_uri():
@@ -611,7 +637,7 @@ def test_oauth_relation_publishes_redirect_uri():
     # Assert:
     relation_out = state_out.get_relations("oauth")[0]
     assert relation_out.local_app_data["redirect_uri"] == (
-        "https://phoenix.example.com/oauth-authorized/oidc"
+        "https://phoenix.example.com/oauth2/sso/tokens"
     )
     assert json.loads(relation_out.local_app_data["grant_types"]) == ["authorization_code"]
     assert "openid email profile" in relation_out.local_app_data["scope"]
@@ -647,7 +673,10 @@ def test_oauth_broken_removes_auth_environment():
     p = oauth_env_prefix()
     assert f"{p}_CLIENT_ID" not in env
     assert "PHOENIX_CSRF_TRUSTED_ORIGINS" not in env
-    # Non-auth settings are untouched.
+    assert "PHOENIX_ROOT_URL" not in env
+    # Non-auth settings are untouched, and the signing secret is retained when
+    # OAuth is removed (Phoenix uses it for saved-credential encryption too).
+    assert "PHOENIX_SECRET" in env
     assert env["PHOENIX_PORT"] == str(PHOENIX_PORT)
 
 
@@ -682,3 +711,115 @@ def test_oauth_allowed_groups_sets_group_env():
     # The group scope is part of the published OAuth request.
     relation_out = state_out.get_relations("oauth")[0]
     assert "groups" in relation_out.local_app_data["scope"]
+
+
+def test_layer_preserves_rock_service_metadata():
+    """The charm keeps the rock's user and working-dir when it redefines the service.
+
+    The fastapi-framework extension runs Phoenix as ``user: _daemon_`` with
+    ``working-dir: /app``. Because the charm's layer uses ``override: replace``,
+    those must be carried over or the workload would start as root in the wrong
+    directory (see the runtime-metadata carry-over in ``_pebble_layer``).
+    """
+    # Arrange — a rock-like layer carrying the non-root runtime identity:
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    layer = ops.pebble.Layer(
+        {
+            "services": {
+                SERVICE_NAME: {
+                    "override": "replace",
+                    "command": "python3 -m phoenix.server.main serve",
+                    "startup": "enabled",
+                    "user": "_daemon_",
+                    "user-id": 584792,
+                    "group": "_daemon_",
+                    "group-id": 584792,
+                    "working-dir": "/app",
+                }
+            },
+            "checks": {
+                CHECK_NAME: {
+                    "override": "replace",
+                    "level": "ready",
+                    "threshold": 3,
+                    "startup": "enabled",
+                    "http": {
+                        "url": "http://localhost:6006/arize_phoenix_version",
+                    },
+                }
+            },
+        }
+    )
+    check_in = testing.CheckInfo(
+        CHECK_NAME,
+        level=ops.pebble.CheckLevel.READY,
+        status=ops.pebble.CheckStatus.UP,
+    )
+    container_in = testing.Container(
+        CONTAINER_NAME,
+        can_connect=True,
+        layers={"base": layer},
+        service_statuses={SERVICE_NAME: ops.pebble.ServiceStatus.ACTIVE},
+        check_infos={check_in},
+    )
+    state_in = testing.State(containers={container_in})
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    plan = state_out.get_container(container_in.name).plan
+    service = plan.services[SERVICE_NAME]
+    assert service.user == "_daemon_"
+    assert service.user_id == 584792
+    assert service.group == "_daemon_"
+    assert service.group_id == 584792
+    assert service.working_dir == "/app"
+
+
+def test_update_status_recovers_blocked_unit(monkeypatch: pytest.MonkeyPatch):
+    """update-status brings a unit left blocked by a slow reconfiguration back to active."""
+    # Arrange — a workload that is not ready yet leaves the unit blocked:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_down = make_container(ops.pebble.CheckStatus.DOWN)
+    state_blocked = ctx.run(
+        ctx.on.config_changed(),
+        testing.State(containers={container_down}),
+    )
+    assert state_blocked.unit_status == testing.BlockedStatus(
+        "Phoenix workload failed to become ready after reconfiguration"
+    )
+
+    # Act — the workload comes up, and the next update-status re-reconciles:
+    container_up = make_container(ops.pebble.CheckStatus.UP)
+    state_out = ctx.run(
+        ctx.on.update_status(),
+        testing.State(
+            containers={container_up},
+            unit_status=testing.BlockedStatus(
+                "Phoenix workload failed to become ready after reconfiguration"
+            ),
+        ),
+    )
+
+    # Assert:
+    assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_update_status_ignores_healthy_unit(monkeypatch: pytest.MonkeyPatch):
+    """update-status does not replan a unit that is already active."""
+    # Arrange:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    state_in = testing.State(
+        containers={container_in},
+        unit_status=testing.ActiveStatus(),
+    )
+
+    # Act:
+    state_out = ctx.run(ctx.on.update_status(), state_in)
+
+    # Assert — status is unchanged (no maintenance/active transition):
+    assert state_out.unit_status == testing.ActiveStatus()

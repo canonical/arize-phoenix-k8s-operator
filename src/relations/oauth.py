@@ -29,9 +29,10 @@ from ops.framework import Object
 logger = logging.getLogger(__name__)
 
 OAUTH_RELATION_NAME = "oauth"
-# Callback path the charm registers with the identity provider. Superset uses the
-# same convention; keep it consistent across Canonical OAuth charms.
-OAUTH_CALLBACK_PATH = "/oauth-authorized/oidc"
+# Phoenix's OAuth2 callback. Phoenix registers the related identity provider
+# under the identifier "sso" (the PHOENIX_OAUTH2_SSO_* environment variables) and
+# serves the authorization-code callback at /oauth2/<idp>/tokens.
+OAUTH_CALLBACK_PATH = "/oauth2/sso/tokens"
 OAUTH_SCOPE = "openid email profile"
 OAUTH_GRANT_TYPES = ["authorization_code"]
 

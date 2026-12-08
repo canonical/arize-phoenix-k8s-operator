@@ -8,7 +8,6 @@
 # The `charm` fixture is defined in conftest.py.
 
 import logging
-import pathlib
 
 import jubilant
 import pytest
@@ -25,8 +24,6 @@ JUJU_WAIT_TIMEOUT = 1200
 def app_fixture(
     request: pytest.FixtureRequest,
     juju: jubilant.Juju,
-    charm_path: pathlib.Path,
-    resource_images: dict[str, str],
 ):
     """Deploy the Arize Phoenix charm with PostgreSQL and wait until active."""
     juju.wait_timeout = JUJU_WAIT_TIMEOUT
@@ -37,6 +34,11 @@ def app_fixture(
         logger.info("--no-juju-setup set; reusing the existing %s deployment", APP_NAME)
         yield APP_NAME
         return
+
+    # Resolved here (not as fixture arguments) so the reuse path above does not
+    # require build artifacts such as a local .charm file.
+    charm_path = request.getfixturevalue("charm_path")
+    resource_images = request.getfixturevalue("resource_images")
 
     juju.deploy(
         "postgresql-k8s",

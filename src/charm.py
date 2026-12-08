@@ -70,6 +70,7 @@ AUTH_ENV_KEYS = (
     "PHOENIX_ENABLE_AUTH",
     "PHOENIX_SECRET",
     "PHOENIX_CSRF_TRUSTED_ORIGINS",
+    "PHOENIX_ROOT_URL",
     f"{PHOENIX_OAUTH2_PREFIX}_CLIENT_ID",
     f"{PHOENIX_OAUTH2_PREFIX}_CLIENT_SECRET",
     f"{PHOENIX_OAUTH2_PREFIX}_OIDC_CONFIG_URL",
@@ -111,6 +112,7 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             self.on[DATABASE_RELATION].relation_broken, self._on_database_broken
         )
         self.framework.observe(self.on.secret_changed, self._on_secret_changed)
+        self.framework.observe(self.on.update_status, self._on_update_status)
         # The OAuth relation registers the charm as an OAuth2/OIDC client with an
         # identity provider and reconciles through the same _reconcile entry point.
         self.oauth = OAuthRelation(self)
@@ -140,16 +142,32 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         # Authentication and OAuth2 identity-provider settings. Applied after the
         # database URL so a ready relation owns these variables.
         self._apply_auth_environment(environment)
+        service: ops.pebble.ServiceDict = {
+            "override": "replace",
+            "summary": "Arize Phoenix server",
+            "command": current.command if current else DEFAULT_SERVICE_COMMAND,
+            "startup": current.startup if current else "enabled",
+            "environment": environment,
+        }
+        # override=replace redefines the whole service, so carry over the runtime
+        # metadata the rock layer supplies (the FastAPI extension runs Phoenix as
+        # `user: _daemon_` with `working-dir: /app`) or they would be dropped and
+        # Phoenix would start as root.
+        if current is not None:
+            for attr, key in (
+                ("user", "user"),
+                ("user_id", "user-id"),
+                ("group", "group"),
+                ("group_id", "group-id"),
+                ("working_dir", "working-dir"),
+                ("requires", "requires"),
+                ("after", "after"),
+                ("before", "before"),
+            ):
+                if (value := getattr(current, attr)) not in (None, ""):
+                    service[key] = value
         return {
-            "services": {
-                SERVICE_NAME: {
-                    "override": "replace",
-                    "summary": "Arize Phoenix server",
-                    "command": current.command if current else DEFAULT_SERVICE_COMMAND,
-                    "startup": current.startup if current else "enabled",
-                    "environment": environment,
-                }
-            },
+            "services": {SERVICE_NAME: service},
             "checks": {
                 CHECK_NAME: {
                     "override": "replace",
@@ -233,6 +251,18 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         """
         self._reconcile()
 
+    def _on_update_status(self, event: ops.UpdateStatusEvent) -> None:
+        """Handle update-status — recover a unit stuck blocked by a slow migration.
+
+        If a reconfiguration times out (e.g. Phoenix is still running database
+        migrations past the readiness window), the unit is left blocked. Once the
+        workload has come up, an update-status re-reconciles and returns the unit
+        to active without waiting for an unrelated event. Only a blocked unit is
+        re-reconciled: a healthy unit needs no replanning here.
+        """
+        if self.container.can_connect() and isinstance(self.unit.status, ops.BlockedStatus):
+            self._reconcile()
+
     def _publish_oauth_client_config(self) -> bool:
         """Publish the OAuth client registration; block on an invalid one.
 
@@ -261,13 +291,17 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
     def _oauth_blocked_reason(self) -> str | None:
         """Return a blocking status message, or None when OAuth can proceed.
 
-        An active `oauth` relation requires a resolvable public URL to build the
+        An active `oauth` relation requires an HTTPS public URL to build the
         redirect URI and the CSRF trusted origin (Phoenix needs those before it
-        can serve OAuth logins).
+        can serve OAuth logins). An HTTP origin is refused: an identity provider
+        will not redirect a browser back to a callback over plain HTTP.
         """
         if not self.oauth.is_related():
             return None
-        if not self._public_url():
+        public_url = self._public_url()
+        if not public_url:
+            return "OAuth requires an HTTPS public URL (set phoenix-public-url)"
+        if not public_url.startswith("https://"):
             return "OAuth requires an HTTPS public URL (set phoenix-public-url)"
         return None
 
@@ -284,15 +318,19 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         Auth-related variables are removed first, so a departed or half-configured
         `oauth` relation never leaves stale settings merged back in. Phoenix only
         runs with authentication enabled once the provider has published complete
-        credentials and a signing secret is available.
+        credentials.
+
+        The ``PHOENIX_SECRET`` signing value is applied *regardless* of the OAuth
+        relation: Phoenix consumes it for saved-credential encryption too, so
+        removing an OAuth relation must not rotate the key by dropping it.
         """
         for key in AUTH_ENV_KEYS:
             environment.pop(key, None)
+        secret = self._phoenix_secret_value()
+        if secret:
+            environment["PHOENIX_SECRET"] = secret
         provider = self.oauth.provider_info()
         if provider is None:
-            return
-        secret = self._phoenix_secret_value()
-        if not secret:
             return
         client_id = provider.client_id
         client_secret = provider.client_secret
@@ -300,7 +338,6 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             # The registration is not complete yet; Phoenix stays unauthenticated.
             return
         environment["PHOENIX_ENABLE_AUTH"] = "True"
-        environment["PHOENIX_SECRET"] = secret
         p = PHOENIX_OAUTH2_PREFIX
         environment[f"{p}_CLIENT_ID"] = client_id
         environment[f"{p}_CLIENT_SECRET"] = client_secret
@@ -328,6 +365,11 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         public_url = self._public_url()
         if public_url:
             environment["PHOENIX_CSRF_TRUSTED_ORIGINS"] = public_url
+            # Phoenix builds the OAuth2 callback (redirect URI) from PHOENIX_ROOT_URL
+            # when set, otherwise from the incoming request's pod address. Point it at
+            # the public origin so the runtime callback matches the redirect URI we
+            # registered with the identity provider.
+            environment["PHOENIX_ROOT_URL"] = public_url
 
     def _phoenix_secret_value(self) -> str | None:
         """Return the PHOENIX_SECRET value, creating it when missing.

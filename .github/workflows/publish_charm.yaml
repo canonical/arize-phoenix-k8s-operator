@@ -23,8 +23,35 @@ on:
     branches: [main]
 
 jobs:
+  # `workflow_run` fires for every completed "Integration tests" run whose head
+  # branch is named `main`, including fork pull requests from a branch called
+  # `main`. Those runs carry unmerged (untrusted) build artifacts, so only accept
+  # artifacts from a push to this repository's own `main` branch.
+  check-trust:
+    name: Verify the run came from a trusted push
+    runs-on: ubuntu-latest
+    outputs:
+      trusted: ${{ steps.check.outputs.trusted }}
+    steps:
+      - name: Check the triggering run
+        id: check
+        env:
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          if [[ "$RUN_EVENT" == "push" && "$HEAD_REPOSITORY" == "$GITHUB_REPOSITORY" ]]; then
+            echo "trusted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Skipping publish: run was '$RUN_EVENT' from '$HEAD_REPOSITORY'"
+            echo "trusted=false" >> "$GITHUB_OUTPUT"
+          fi
+
   publish-to-edge:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    name: Publish the built charm and image to Charmhub
+    needs: check-trust
+    if: >-
+      ${{ needs.check-trust.outputs.trusted == 'true'
+          && github.event.workflow_run.conclusion == 'success' }}
     uses: canonical/operator-workflows/.github/workflows/publish_charm.yaml@main
     permissions:
       actions: read
@@ -33,5 +60,13 @@ jobs:
     secrets: inherit
     with:
       resource-mapping: '{"phoenix": "phoenix-image"}'
+      # The reusable workflow's change detection diffs github.event.before/after,
+      # which are absent on workflow_run, so force publishing: the trust check
+      # above (a push to main) already establishes that there is something to
+      # publish.
+      force-publish: true
       # Use the build artifacts from the integration run that just succeeded.
       workflow-run-id: ${{ github.event.workflow_run.id }}
+      # The OAuth interface comes from a PyPI package, not a Charmhub charm
+      # library, so there are no libraries to release.
+      publish-libs: false
