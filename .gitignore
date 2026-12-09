@@ -4,7 +4,10 @@ build/
 *.rock
 .tox/
 .coverage
-__pycache__/
+**/__pycache__/
+.pytest_cache/
+.venv/
+.ruff_cache/
 *.py[cod]
 .idea
 .vscode/

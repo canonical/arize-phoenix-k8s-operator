@@ -128,6 +128,13 @@ actions:
 containers:
   phoenix:
     resource: phoenix-image
+    # Run the workload container (Pebble) as the rock's `_daemon_` user (see
+    # `run-user` in rock/rockcraft.yaml). With a non-root uid/gid, Juju sets the
+    # pod's security context (fsGroup) so the mounted phoenix-data volume is
+    # writable by that user, removing the need for any ownership handling in the
+    # charm code.
+    uid: 584792
+    gid: 584792
     mounts:
       - storage: phoenix-data
         location: /app-data
