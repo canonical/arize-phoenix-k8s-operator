@@ -3,6 +3,7 @@
 #
 # To learn more about testing, see https://canonical.com/juju/docs/ops/latest/explanation/testing/
 
+import dataclasses
 import json
 
 import ops
@@ -10,10 +11,13 @@ import pytest
 from ops import testing
 
 from charm import (
+    ADMIN_PASSWORD_ENV,
     CHECK_NAME,
     CONTAINER_NAME,
     DATABASE_NAME,
     DATABASE_RELATION,
+    PEER_RELATION,
+    PEER_SECRET_ID_FIELD,
     SERVICE_NAME,
     ArizePhoenixK8SOperatorCharm,
 )
@@ -113,7 +117,8 @@ def test_pebble_ready():
     # Arrange:
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
     container_in = make_container(ops.pebble.CheckStatus.UP)
-    state_in = testing.State(containers={container_in})
+    # The leader generates the deployment secret; a single-unit deployment is the leader.
+    state_in = testing.State(containers={container_in}, leader=True)
 
     # Act:
     state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
@@ -132,7 +137,7 @@ def test_pebble_ready_service_not_ready(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
     container_in = make_container(ops.pebble.CheckStatus.DOWN)
-    state_in = testing.State(containers={container_in})
+    state_in = testing.State(containers={container_in}, leader=True)
 
     # Act & assert:
     with pytest.raises(testing.errors.UncaughtCharmError):
@@ -218,6 +223,7 @@ def test_config_changed_updates_environment():
         containers={container_in},
         config={"phoenix-port": 7000},
         opened_ports={testing.TCPPort(PHOENIX_PORT)},  # Simulate the default port being open.
+        leader=True,
     )
 
     # Act:
@@ -249,7 +255,7 @@ def test_database_relation_sets_environment():
         interface="postgresql_client",
         remote_app_data=app_relation_data,
     )
-    state_in = testing.State(containers={container_in}, relations={relation})
+    state_in = testing.State(containers={container_in}, relations={relation}, leader=True)
 
     # Act:
     state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
@@ -273,7 +279,7 @@ def test_database_relation_not_ready_no_environment():
         interface="postgresql_client",
         remote_app_data={},  # Relation exists but the backend has not populated data yet.
     )
-    state_in = testing.State(containers={container_in}, relations={relation})
+    state_in = testing.State(containers={container_in}, relations={relation}, leader=True)
 
     # Act:
     state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
@@ -334,7 +340,7 @@ def test_database_relation_incomplete_data_no_environment():
         interface="postgresql_client",
         remote_app_data={"database": "phoenix"},
     )
-    state_in = testing.State(containers={container_in}, relations={relation})
+    state_in = testing.State(containers={container_in}, relations={relation}, leader=True)
 
     # Act:
     state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
@@ -357,7 +363,7 @@ def test_database_relation_missing_credentials_no_environment():
         interface="postgresql_client",
         remote_app_data={"database": "phoenix", "endpoints": "postgresql:5432"},
     )
-    state_in = testing.State(containers={container_in}, relations={relation})
+    state_in = testing.State(containers={container_in}, relations={relation}, leader=True)
 
     # Act:
     state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
@@ -387,7 +393,9 @@ def test_database_relation_secret_credentials_environment():
             "secret-user": secret.id,
         },
     )
-    state_in = testing.State(containers={container_in}, relations={relation}, secrets={secret})
+    state_in = testing.State(
+        containers={container_in}, relations={relation}, secrets={secret}, leader=True
+    )
 
     # Act:
     state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
@@ -417,7 +425,7 @@ def test_database_relation_broken_removes_environment():
         interface="postgresql_client",
         remote_app_data=app_relation_data,
     )
-    state_in = testing.State(containers={container_in}, relations={relation})
+    state_in = testing.State(containers={container_in}, relations={relation}, leader=True)
 
     # Act — first make sure the URL is set while the relation is up:
     state_when_joined = ctx.run(ctx.on.relation_changed(relation), state_in)
@@ -444,7 +452,7 @@ def test_pebble_ready_then_config_changed_reapplies_layer(monkeypatch: pytest.Mo
     monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
     ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
     container_in = make_container(ops.pebble.CheckStatus.UP)
-    state_in = testing.State(containers={container_in})
+    state_in = testing.State(containers={container_in}, leader=True)
 
     # Act:
     state_after_ready = ctx.run(ctx.on.pebble_ready(container_in), state_in)
@@ -472,7 +480,7 @@ def test_database_url_percent_encodes_credentials():
             "password": "p@ss/w:rd",
         },
     )
-    state_in = testing.State(containers={container_in}, relations={relation})
+    state_in = testing.State(containers={container_in}, relations={relation}, leader=True)
 
     # Act:
     state_out = ctx.run(ctx.on.relation_changed(relation), state_in)
@@ -502,7 +510,9 @@ def test_secret_changed_refreshes_database_credentials():
             "secret-user": secret.id,
         },
     )
-    state_in = testing.State(containers={container_in}, relations={relation}, secrets={secret})
+    state_in = testing.State(
+        containers={container_in}, relations={relation}, secrets={secret}, leader=True
+    )
 
     # Act:
     state_out = ctx.run(ctx.on.secret_changed(secret), state_in)
@@ -762,7 +772,7 @@ def test_layer_preserves_rock_service_metadata():
         service_statuses={SERVICE_NAME: ops.pebble.ServiceStatus.ACTIVE},
         check_infos={check_in},
     )
-    state_in = testing.State(containers={container_in})
+    state_in = testing.State(containers={container_in}, leader=True)
 
     # Act:
     state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
@@ -785,7 +795,7 @@ def test_update_status_recovers_blocked_unit(monkeypatch: pytest.MonkeyPatch):
     container_down = make_container(ops.pebble.CheckStatus.DOWN)
     state_blocked = ctx.run(
         ctx.on.config_changed(),
-        testing.State(containers={container_down}),
+        testing.State(containers={container_down}, leader=True),
     )
     assert state_blocked.unit_status == testing.BlockedStatus(
         "Phoenix workload failed to become ready after reconfiguration"
@@ -800,6 +810,7 @@ def test_update_status_recovers_blocked_unit(monkeypatch: pytest.MonkeyPatch):
             unit_status=testing.BlockedStatus(
                 "Phoenix workload failed to become ready after reconfiguration"
             ),
+            leader=True,
         ),
     )
 
@@ -823,3 +834,150 @@ def test_update_status_ignores_healthy_unit(monkeypatch: pytest.MonkeyPatch):
 
     # Assert — status is unchanged (no maintenance/active transition):
     assert state_out.unit_status == testing.ActiveStatus()
+
+
+def test_non_leader_waits_for_deployment_secret(monkeypatch: pytest.MonkeyPatch):
+    """A non-leader without the shared deployment secret waits instead of starting."""
+    # Arrange:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    state_in = testing.State(containers={container_in}, leader=False)
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert — no secret yet, so the unit waits for the leader rather than starting
+    # with a different (missing) signing key from its peers.
+    assert state_out.unit_status == testing.WaitingStatus(
+        "waiting for the deployment secret from the leader"
+    )
+
+
+def test_non_leader_resolves_deployment_secret_from_peer(monkeypatch: pytest.MonkeyPatch):
+    """A non-leader reads the shared secret via the peer-relayed ID and becomes active."""
+    # Arrange:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    secret = testing.Secret(
+        id="secret:deployment",
+        tracked_content={"secret": "s" * 48, "admin-password": "p" * 32},
+    )
+    peer = testing.PeerRelation(
+        endpoint=PEER_RELATION,
+        interface="phoenix-peer",
+        local_app_data={PEER_SECRET_ID_FIELD: secret.id},
+    )
+    state_in = testing.State(
+        containers={container_in},
+        relations={peer},
+        secrets={secret},
+        leader=False,
+    )
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    assert state_out.unit_status == testing.ActiveStatus()
+    env = state_out.get_container(container_in.name).plan.services[SERVICE_NAME].environment
+    assert env["PHOENIX_SECRET"] == "s" * 48
+    assert env[ADMIN_PASSWORD_ENV] == "p" * 32
+
+
+def test_leader_relays_deployment_secret_id(monkeypatch: pytest.MonkeyPatch):
+    """The leader creates the deployment secret, applies it, and relays its ID to peers."""
+    # Arrange:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    peer = testing.PeerRelation(endpoint=PEER_RELATION, interface="phoenix-peer")
+    state_in = testing.State(containers={container_in}, relations={peer}, leader=True)
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    assert state_out.unit_status == testing.ActiveStatus()
+    peer_out = state_out.get_relations(PEER_RELATION)[0]
+    assert peer_out.local_app_data[PEER_SECRET_ID_FIELD].startswith("secret:")
+    env = state_out.get_container(container_in.name).plan.services[SERVICE_NAME].environment
+    assert len(env["PHOENIX_SECRET"]) >= 32
+    assert len(env[ADMIN_PASSWORD_ENV]) >= 32
+
+
+def test_config_signing_secret_overrides_generated(monkeypatch: pytest.MonkeyPatch):
+    """An operator-provided phoenix-secret (Juju secret) replaces the generated key."""
+    # Arrange:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    # Secret-typed config values reference a secret ID of the form secret:<20 hex chars>.
+    operator_secret_id = "secret:" + "a" * 20
+    operator_secret = testing.Secret(
+        id=operator_secret_id,
+        tracked_content={"secret": "operator-chosen-signing-key"},
+    )
+    state_in = testing.State(
+        containers={container_in},
+        config={"phoenix-secret": operator_secret_id},
+        secrets={operator_secret},
+        leader=True,
+    )
+
+    # Act:
+    state_out = ctx.run(ctx.on.pebble_ready(container_in), state_in)
+
+    # Assert:
+    env = state_out.get_container(container_in.name).plan.services[SERVICE_NAME].environment
+    assert env["PHOENIX_SECRET"] == "operator-chosen-signing-key"
+    # The default admin password is still generated and applied regardless.
+    assert len(env[ADMIN_PASSWORD_ENV]) >= 32
+
+
+def test_database_relation_partial_update_keeps_previous_url(monkeypatch: pytest.MonkeyPatch):
+    """An unready (but still joined) database relation keeps the previous URL."""
+    # Arrange:
+    monkeypatch.setattr("charm.time.sleep", lambda _: None)  # Do not actually sleep.
+    ctx = testing.Context(ArizePhoenixK8SOperatorCharm)
+    container_in = make_container(ops.pebble.CheckStatus.UP)
+    ready = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data={
+            "database": "phoenix",
+            "endpoints": "postgresql:5432",
+            "username": "phoenix-user",
+            "password": "phoenix-password",
+        },
+        id=1,
+    )
+    state_ready = ctx.run(
+        ctx.on.relation_changed(ready),
+        testing.State(containers={container_in}, relations={ready}, leader=True),
+    )
+    env = state_ready.get_container(container_in.name).plan.services[SERVICE_NAME].environment
+    assert env["PHOENIX_SQL_DATABASE_URL"] == (
+        "postgresql://phoenix-user:phoenix-password@postgresql:5432/phoenix"
+    )
+
+    # Act — the provider's credentials become temporarily unavailable, but the
+    # relation is still joined, so the previous URL must be kept (never dropped
+    # back to SQLite, which would strand the intervening writes).
+    partial = testing.Relation(
+        endpoint=DATABASE_RELATION,
+        interface="postgresql_client",
+        remote_app_data={"database": "phoenix"},
+        id=1,
+    )
+    state_out = ctx.run(
+        ctx.on.relation_changed(partial),
+        dataclasses.replace(state_ready, relations=frozenset({partial})),
+    )
+
+    # Assert:
+    env = state_out.get_container(container_in.name).plan.services[SERVICE_NAME].environment
+    assert env["PHOENIX_SQL_DATABASE_URL"] == (
+        "postgresql://phoenix-user:phoenix-password@postgresql:5432/phoenix"
+    )

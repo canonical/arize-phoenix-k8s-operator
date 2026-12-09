@@ -1,15 +1,19 @@
 # Copyright 2026 Canonical
 # See LICENSE file for licensing details.
 #
-# This workflow reuses Canonical's operator-workflows publish workflow. The
-# publish workflow does not build the rock/charm itself — it pulls the build
-# artifacts from an integration-test run that matches the pushed Git tree (see
-# the `workflow-run-id` input). Publishing is therefore triggered by a successful
-# "Integration tests" run on `main` (rather than directly on push), and that run
-# is the source of the artifacts. On `main`:
-#   - integration tests build the rock and the charm, and push the rock image
-#   - a successful run then triggers this workflow, which uploads the charm and
-#     the OCI image resource (phoenix-image) to Charmhub
+# This workflow reuses Canonical's operator-workflows publish workflow. It runs
+# on every push to `main` rather than on a `workflow_run` completion, mirroring
+# the Charmed Superset and Trino operators.
+#
+# A `push` event carries `github.event.before`/`github.event.after`, so the
+# reusable workflow's ordinary change detection works directly — no
+# `force-publish` is needed (that input is only for events such as
+# `workflow_run` that lack those fields, and forcing it bypasses change
+# detection). Because only this repository can push to its own `main` branch,
+# the run is inherently trusted and its artifacts come from the matching
+# integration run (the reusable workflow locates it by git tree id, so the
+# pull request's integration run must match the merge commit — squash/rebase
+# merges do; keep that in mind if you change the repository's merge strategy).
 #
 # The resource-mapping input maps the rock image name ("phoenix") to the charm
 # OCI resource name ("phoenix-image"). Requires a CHARMHUB_TOKEN secret.
@@ -17,41 +21,21 @@
 name: Publish to edge
 
 on:
-  workflow_run:
-    workflows: ["Integration tests"]
-    types: [completed]
-    branches: [main]
+  push:
+    branches:
+      - main
+    paths-ignore:
+      # Integration tests skip the build when only these files change (the
+      # operator-workflows defaults), so there would be no artifacts to publish.
+      # Keep in sync with integration_test.yaml.
+      - "**.md"
+      - "**.rst"
+      - "**.custom_wordlist.txt"
+      - LICENSE
 
 jobs:
-  # `workflow_run` fires for every completed "Integration tests" run whose head
-  # branch is named `main`, including fork pull requests from a branch called
-  # `main`. Those runs carry unmerged (untrusted) build artifacts, so only accept
-  # artifacts from a push to this repository's own `main` branch.
-  check-trust:
-    name: Verify the run came from a trusted push
-    runs-on: ubuntu-latest
-    outputs:
-      trusted: ${{ steps.check.outputs.trusted }}
-    steps:
-      - name: Check the triggering run
-        id: check
-        env:
-          RUN_EVENT: ${{ github.event.workflow_run.event }}
-          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
-        run: |
-          if [[ "$RUN_EVENT" == "push" && "$HEAD_REPOSITORY" == "$GITHUB_REPOSITORY" ]]; then
-            echo "trusted=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Skipping publish: run was '$RUN_EVENT' from '$HEAD_REPOSITORY'"
-            echo "trusted=false" >> "$GITHUB_OUTPUT"
-          fi
-
   publish-to-edge:
     name: Publish the built charm and image to Charmhub
-    needs: check-trust
-    if: >-
-      ${{ needs.check-trust.outputs.trusted == 'true'
-          && github.event.workflow_run.conclusion == 'success' }}
     uses: canonical/operator-workflows/.github/workflows/publish_charm.yaml@main
     permissions:
       actions: read
@@ -59,14 +43,8 @@ jobs:
       packages: write
     secrets: inherit
     with:
+      channel: latest/edge
       resource-mapping: '{"phoenix": "phoenix-image"}'
-      # The reusable workflow's change detection diffs github.event.before/after,
-      # which are absent on workflow_run, so force publishing: the trust check
-      # above (a push to main) already establishes that there is something to
-      # publish.
-      force-publish: true
-      # Use the build artifacts from the integration run that just succeeded.
-      workflow-run-id: ${{ github.event.workflow_run.id }}
       # The OAuth interface comes from a PyPI package, not a Charmhub charm
       # library, so there are no libraries to release.
       publish-libs: false

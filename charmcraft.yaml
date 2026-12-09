@@ -51,11 +51,16 @@ config:
 
     phoenix-secret:
       description: |
-        A long string (ideally >= 32 characters, a good mix of characters and
-        numbers) that Phoenix uses to sign JWTs and API keys for the deployment.
-        If unset, the charm generates one and keeps it in a Juju secret. Changing
-        this value invalidates all previously issued tokens and API keys.
-      type: string
+        A Juju secret holding the long string (ideally >= 32 characters) that
+        Phoenix uses to sign JWTs and API keys for the deployment. Reference a
+        Juju secret by ID, e.g.
+        `juju config arize-phoenix-k8s phoenix-secret=secret:<id>`; the secret
+        content should hold the key under a single entry. Using a secret-typed
+        option keeps the signing key out of plain `juju config` output, so model
+        users who cannot read Juju secrets cannot read it. If unset, the charm
+        generates a key and keeps it in its own Juju secret. Changing this value
+        invalidates all previously issued tokens and API keys.
+      type: secret
 
     phoenix-public-url:
       description: |
@@ -163,3 +168,10 @@ requires:
   oauth:
     interface: oauth
     limit: 1
+
+# (Optional) Peer relation used to coordinate units — the leader records the ID
+# of the charm-owned deployment secret here so a non-leader that starts first can
+# read the shared signing/encryption key without waiting for an update-status cycle.
+peers:
+  peer:
+    interface: phoenix-peer

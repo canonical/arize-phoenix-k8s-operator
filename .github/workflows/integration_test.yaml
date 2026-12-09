@@ -17,11 +17,10 @@ name: Integration tests
 
 on:
   pull_request:
-  # Run on `main` too: the publish workflow releases the build artifacts produced by
-  # a successful integration run, so a merge to main must produce one.
-  push:
-    branches:
-      - main
+  # No `push` trigger here: the publish workflow (publish_charm.yaml), which runs
+  # on push to `main`, locates the matching integration run by git tree id, i.e.
+  # the completed run for the merged pull request. Running integration again on
+  # `main` would race the publish workflow and produce duplicate builds.
   schedule:
     - cron: "0 15 * * SAT"
 

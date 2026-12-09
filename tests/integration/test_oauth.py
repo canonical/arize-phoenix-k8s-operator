@@ -85,8 +85,8 @@ def _root_config(status: jubilant.Status) -> tuple[bool, list[str]] | None:
         return None
     try:
         text = requests.get(url, timeout=10).text
-    except requests.ConnectionError:
-        # Workload may be mid-restart; keep polling.
+    except (requests.ConnectionError, requests.Timeout):
+        # Workload may be mid-restart or slow to respond; keep polling.
         return None
     idps_match = _OAUTH2_IDPS_RE.search(text)
     if idps_match is None:

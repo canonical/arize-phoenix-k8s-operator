@@ -36,9 +36,10 @@ The repository reuses Canonical's `operator-workflows` reusable workflows:
   (to GHCR for pull requests from this repository, or as an action artifact for
   fork pull requests), deploys to Canonical Kubernetes, and runs the integration
   tests (which relate the charm to `postgresql-k8s`).
-- `publish_charm.yaml` — after a successful `Integration tests` run on `main`,
-  publishes the charm plus the `phoenix-image` OCI resource built by that run to
-  Charmhub. Requires a `CHARMHUB_TOKEN` secret.
+- `publish_charm.yaml` — on push to `main`, publishes the charm plus the
+  `phoenix-image` OCI resource to Charmhub, reusing the artifacts from the
+  matching integration run (located by git tree id). Requires a `CHARMHUB_TOKEN`
+  secret.
 - `promote_charm.yaml` — promote the charm between channels.
 - `auto_update_charm_libs.yaml` — keep Charmhub charm libraries up to date.
 
@@ -130,12 +131,17 @@ in. Restrict who can authenticate to your organization at the identity provider
 (for example the hosted-domain of your Google Workspace) and, optionally, use the
 `oauth2-allowed-groups` config to allow only members of specific groups.
 
+The charm also replaces Phoenix's built-in default admin password: it generates a
+strong, secret-backed `PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD` and applies it on
+startup, so the `admin@localhost` account never keeps the upstream `admin`
+password even when local password login remains available.
+
 Configuration options controlling sign-in:
 
 | Option | Effect |
 | --- | --- |
 | `phoenix-public-url` | External HTTPS origin, used for the callback URI and CSRF trusted origin. |
-| `phoenix-secret` | JWT/API-key signing secret. If unset, the charm generates one and keeps it in a Juju secret. Rotating it invalidates all tokens and API keys. |
+| `phoenix-secret` | JWT/API-key signing secret, referenced by **Juju-secret ID** (a secret-typed option, so the key itself is never shown in `juju config`). If unset, the charm generates one and keeps it in its own Juju secret. Rotating it invalidates all tokens and API keys. |
 | `oauth2-idp-display-name` | Name shown on the Phoenix login page. |
 | `oauth2-allow-signup` | Whether new users may self-register on first login (default `false`). |
 | `oauth2-auto-login` | Skip the Phoenix login screen and go straight to the provider (default `true`). |

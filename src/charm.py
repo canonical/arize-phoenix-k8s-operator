@@ -8,7 +8,7 @@ import logging
 import secrets
 import time
 from collections.abc import Mapping
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import ops
 
@@ -29,6 +29,11 @@ CONTAINER_NAME = "phoenix"  # Name of the workload container, matches charmcraft
 SERVICE_NAME = "fastapi"
 CHECK_NAME = "phoenix-ready"  # Name of the Pebble readiness check we add.
 DATABASE_RELATION = "postgresql"
+# Peer relation used to coordinate units (see peers in charmcraft.yaml). The
+# leader records the ID of the charm-owned deployment secret in its application
+# databag so a non-leader that starts first can still read the shared key.
+PEER_RELATION = "peer"
+PEER_SECRET_ID_FIELD = "secret-id"
 # The PostgreSQL database we request over the `postgresql_client` interface (see
 # https://charmhub.io/integrations/postgresql_client).
 DATABASE_NAME = "phoenix"
@@ -59,9 +64,14 @@ CONFIG_ROLE_MAPPING = "oauth2-role-mapping"
 # workload reads `PHOENIX_OAUTH2_<IDP>_*`. We register the related provider under
 # the identifier "sso" and give it a human-friendly display name via config.
 OAUTH_IDP = "sso"
-# A Juju secret owned by the charm that holds the PHOENIX_SECRET (JWT signing)
-# value, generated once and rotated on demand.
-PHOENIX_SECRET_LABEL = "phoenix-secret"
+# A Juju secret owned by the charm (application-scoped) that holds the
+# PHOENIX_SECRET (JWT signing) value and the generated default admin password
+# (PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD). It is created once by the leader and
+# read by every unit; see _deployment_secret.
+DEPLOYMENT_SECRET_LABEL = "phoenix-secret"
+# Phoenix applies this on the default `admin@localhost` account. We always set a
+# strong generated value so the default `admin` password never survives startup.
+ADMIN_PASSWORD_ENV = "PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD"
 # Environment variables the charm manages for Phoenix authentication. Dropped
 # all at once so a departed or half-configured `oauth` relation never leaves a
 # stale variable behind.
@@ -93,6 +103,21 @@ DEFAULT_SERVICE_COMMAND = "/bin/python3 -m phoenix.server.main serve"
 WORKLOAD_VERSION = "22.1.0"
 
 
+def _secret_content_value(content: Mapping[str, str]) -> str | None:
+    """Return the single meaningful value of a Juju secret content mapping.
+
+    Operator-provided secrets may store their value under any key. Accept the
+    conventional ``secret``/``value`` keys first, then fall back to a single-entry
+    secret; refuse ambiguous multi-key content rather than guessing.
+    """
+    for key in ("secret", "value"):
+        if key in content:
+            return content[key]
+    if len(content) == 1:
+        return next(iter(content.values()))
+    return None
+
+
 class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
     """Charm the Arize Phoenix workload."""
 
@@ -113,6 +138,9 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         )
         self.framework.observe(self.on.secret_changed, self._on_secret_changed)
         self.framework.observe(self.on.update_status, self._on_update_status)
+        self.framework.observe(
+            self.on[PEER_RELATION].relation_changed, self._on_peer_relation_changed
+        )
         # The OAuth relation registers the charm as an OAuth2/OIDC client with an
         # identity provider and reconciles through the same _reconcile entry point.
         self.oauth = OAuthRelation(self)
@@ -137,7 +165,12 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         db_url = self._database_url()
         if db_url:
             environment["PHOENIX_SQL_DATABASE_URL"] = db_url
-        else:
+        elif not self._database_is_related():
+            # No database relation: drop any previously configured URL. A related
+            # database whose credentials are not ready yet keeps the previous URL,
+            # so Phoenix never silently switches back to SQLite (and later back to
+            # PostgreSQL, losing the intervening writes) while the provider is
+            # merely mid-scale-down or publishing credentials.
             environment.pop("PHOENIX_SQL_DATABASE_URL", None)
         # Authentication and OAuth2 identity-provider settings. Applied after the
         # database URL so a ready relation owns these variables.
@@ -197,6 +230,10 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         if reason:
             self.unit.status = ops.BlockedStatus(reason)
             return
+        reason = self._deployment_secret_wait_reason()
+        if reason:
+            self.unit.status = ops.WaitingStatus(reason)
+            return
         self.container.add_layer(RUNTIME_LAYER_NAME, self._pebble_layer(), combine=True)
         self.container.replan()  # Starts the service (startup is enabled in the rock layer).
         self.wait_for_ready()
@@ -251,16 +288,29 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         """
         self._reconcile()
 
+    def _on_peer_relation_changed(self, event: ops.RelationChangedEvent) -> None:
+        """Handle peer-relation-changed — the leader may have published the secret ID.
+
+        A non-leader that started before the leader created the deployment secret
+        waits for it; once the leader writes the secret ID into the peer databag
+        (or the secret is otherwise granted), this event re-reconciles the unit.
+        """
+        self._reconcile()
+
     def _on_update_status(self, event: ops.UpdateStatusEvent) -> None:
-        """Handle update-status — recover a unit stuck blocked by a slow migration.
+        """Handle update-status — recover a unit stuck blocked or waiting.
 
         If a reconfiguration times out (e.g. Phoenix is still running database
-        migrations past the readiness window), the unit is left blocked. Once the
-        workload has come up, an update-status re-reconciles and returns the unit
-        to active without waiting for an unrelated event. Only a blocked unit is
-        re-reconciled: a healthy unit needs no replanning here.
+        migrations past the readiness window), the unit is left blocked. A
+        non-leader that starts before the deployment secret exists is left
+        waiting. Once the workload has come up or the secret is available, an
+        update-status re-reconciles and returns the unit to active without
+        waiting for an unrelated event. Only an inactive unit is re-reconciled:
+        a healthy unit needs no replanning here.
         """
-        if self.container.can_connect() and isinstance(self.unit.status, ops.BlockedStatus):
+        if self.container.can_connect() and isinstance(
+            self.unit.status, (ops.BlockedStatus, ops.WaitingStatus)
+        ):
             self._reconcile()
 
     def _publish_oauth_client_config(self) -> bool:
@@ -301,7 +351,7 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         public_url = self._public_url()
         if not public_url:
             return "OAuth requires an HTTPS public URL (set phoenix-public-url)"
-        if not public_url.startswith("https://"):
+        if not self._is_https_origin(public_url):
             return "OAuth requires an HTTPS public URL (set phoenix-public-url)"
         return None
 
@@ -311,6 +361,18 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         if not url:
             return None
         return str(url).rstrip("/")
+
+    @staticmethod
+    def _is_https_origin(url: str) -> bool:
+        """Return whether ``url`` is an HTTPS origin with a non-empty host.
+
+        An OAuth callback must travel back to the browser over TLS, so both the
+        scheme (``https``) and a real hostname are required. A scheme check alone
+        would accept ``https://`` (no host) or a bare ``https://userinfo``, which
+        still leaks the callback over an unencrypted or unexpected origin.
+        """
+        parsed = urlsplit(url)
+        return parsed.scheme == "https" and bool(parsed.hostname)
 
     def _apply_auth_environment(self, environment: dict[str, str]) -> None:
         """Add or drop the Phoenix authentication/OAuth2 environment variables.
@@ -322,13 +384,18 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
 
         The ``PHOENIX_SECRET`` signing value is applied *regardless* of the OAuth
         relation: Phoenix consumes it for saved-credential encryption too, so
-        removing an OAuth relation must not rotate the key by dropping it.
+        removing an OAuth relation must not rotate the key by dropping it. The
+        default admin password is likewise always applied, so the built-in
+        ``admin@localhost`` account never keeps the upstream ``admin`` password.
         """
         for key in AUTH_ENV_KEYS:
             environment.pop(key, None)
         secret = self._phoenix_secret_value()
         if secret:
             environment["PHOENIX_SECRET"] = secret
+        admin_password = self._admin_password_value()
+        if admin_password:
+            environment[ADMIN_PASSWORD_ENV] = admin_password
         provider = self.oauth.provider_info()
         if provider is None:
             return
@@ -372,30 +439,113 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             environment["PHOENIX_ROOT_URL"] = public_url
 
     def _phoenix_secret_value(self) -> str | None:
-        """Return the PHOENIX_SECRET value, creating it when missing.
+        """Return the PHOENIX_SECRET value.
 
-        Prefers an operator-provided `phoenix-secret` config value. Otherwise the
-        charm generates one and keeps it in a Juju secret so it stays stable across
-        restarts and can be rotated by updating the secret.
+        Prefers the operator-provided ``phoenix-secret`` config (a Juju secret).
+        Otherwise falls back to the signing value generated and held in the
+        charm-owned deployment secret.
         """
-        configured = self.config.get(CONFIG_PHOENIX_SECRET)
+        configured = self._configured_signing_secret()
         if configured:
-            return str(configured)
-        try:
-            secret = self.model.get_secret(label=PHOENIX_SECRET_LABEL)
-        except ops.SecretNotFoundError:
-            secret = None
+            return configured
+        secret = self._deployment_secret()
+        if secret is None:
+            return None
+        return secret.get_content().get("secret")
+
+    def _admin_password_value(self) -> str | None:
+        """Return the generated default admin password, or None while unavailable."""
+        secret = self._deployment_secret()
+        if secret is None:
+            return None
+        return secret.get_content().get("admin-password")
+
+    def _deployment_secret_wait_reason(self) -> str | None:
+        """Return a waiting reason until the deployment secret is available.
+
+        Non-leader units cannot create application secrets, so they wait for the
+        leader to create the shared deployment secret and publish its ID. The peer
+        relation-changed / secret-changed / update-status events re-reconcile the
+        unit once it can read the secret, so no unit starts with a different
+        signing/encryption key from its peers.
+        """
+        if self._deployment_secret() is None:
+            return "waiting for the deployment secret from the leader"
+        return None
+
+    def _deployment_secret(self) -> ops.Secret | None:
+        """Return the charm-owned deployment secret, creating it on the leader.
+
+        The secret holds the ``PHOENIX_SECRET`` (JWT signing) value and the
+        generated ``PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD``. It is owned by the
+        application, so every unit can read it once it exists; the leader records
+        the secret ID in the peer databag so a non-leader that starts first can
+        resolve it promptly. Returns None only for a non-leader before the leader
+        has created it.
+        """
+        secret = self._lookup_deployment_secret()
         if secret is not None:
-            return secret.get_content().get("secret")
+            return secret
         if not self.unit.is_leader():
             return None
-        value = secrets.token_urlsafe(48)
-        self.app.add_secret(
-            {"secret": value},
-            label=PHOENIX_SECRET_LABEL,
-            description="Phoenix JWT signing secret (PHOENIX_SECRET)",
+        secret = self.app.add_secret(
+            {
+                "secret": secrets.token_urlsafe(48),
+                "admin-password": secrets.token_urlsafe(32),
+            },
+            label=DEPLOYMENT_SECRET_LABEL,
+            description="Phoenix signing secret and default admin password",
         )
-        return value
+        if secret.id is not None:
+            self._relay_secret_id(secret.id)
+        return secret
+
+    def _lookup_deployment_secret(self) -> ops.Secret | None:
+        """Resolve the deployment secret by label or by the peer-relayed ID."""
+        try:
+            return self.model.get_secret(label=DEPLOYMENT_SECRET_LABEL)
+        except ops.SecretNotFoundError:
+            pass
+        secret_id = self._peer_secret_id()
+        if secret_id is not None:
+            try:
+                return self.model.get_secret(id=secret_id)
+            except ops.SecretNotFoundError:
+                logger.warning("peer-referenced deployment secret '%s' is gone", secret_id)
+        return None
+
+    def _peer_secret_id(self) -> str | None:
+        """Return the deployment secret ID the leader published to the peer databag."""
+        for relation in self.model.relations[PEER_RELATION]:
+            if secret_id := relation.data[relation.app].get(PEER_SECRET_ID_FIELD):
+                return secret_id
+        return None
+
+    def _relay_secret_id(self, secret_id: str) -> None:
+        """Publish the deployment secret ID in the peer application databag."""
+        for relation in self.model.relations[PEER_RELATION]:
+            if relation.data[relation.app].get(PEER_SECRET_ID_FIELD) != secret_id:
+                relation.data[relation.app][PEER_SECRET_ID_FIELD] = secret_id
+
+    def _configured_signing_secret(self) -> str | None:
+        """Resolve the operator-provided ``phoenix-secret`` config (a Juju secret).
+
+        ``phoenix-secret`` is a secret-typed config option whose value is a secret
+        ID; reading it here keeps the signing key out of plain ``juju config``
+        output. The secret content may hold the key under any single entry, or
+        under the conventional ``secret``/``value`` key.
+        """
+        secret_id = self.config.get(CONFIG_PHOENIX_SECRET)
+        if not secret_id:
+            return None
+        try:
+            content = self.model.get_secret(id=str(secret_id)).get_content(refresh=True)
+        except ops.SecretNotFoundError:
+            logger.error(
+                "configured %s secret '%s' does not exist", CONFIG_PHOENIX_SECRET, secret_id
+            )
+            return None
+        return _secret_content_value(content)
 
     def _request_database(self, relation: ops.Relation) -> None:
         """Request a database by writing its name into the relation databag.
@@ -425,6 +575,10 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
         if reason:
             self.unit.status = ops.BlockedStatus(reason)
             return
+        reason = self._deployment_secret_wait_reason()
+        if reason:
+            self.unit.status = ops.WaitingStatus(reason)
+            return
         self.container.add_layer(
             RUNTIME_LAYER_NAME,
             self._pebble_layer(),
@@ -439,6 +593,12 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
             )
             return
         self.unit.status = ops.ActiveStatus()
+
+    def _database_is_related(self) -> bool:
+        """Return whether a PostgreSQL application relation is currently joined."""
+        return any(
+            relation.app is not None for relation in self.model.relations[DATABASE_RELATION]
+        )
 
     def _database_url(self) -> str | None:
         """Build a PostgreSQL connection string from the database relation.
