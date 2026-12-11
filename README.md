@@ -8,10 +8,10 @@ Avoid using this README file for information that is maintained or published els
 Use links instead.
 -->
 
-# arize-phoenix-k8s-operator
+# arize-phoenix-k8s
 
-Charmhub package name: arize-phoenix-k8s-operator
-More information: https://charmhub.io/arize-phoenix-k8s-operator
+Charmhub package name: arize-phoenix-k8s
+More information: https://charmhub.io/arize-phoenix-k8s
 
 A Juju charmed operator for [Arize Phoenix](https://github.com/Arize-ai/phoenix),
 an open source AI observability platform for LLM application experimentation,
@@ -26,6 +26,26 @@ evaluation, and troubleshooting.
 - `.github/workflows/` — CI/CD based on Canonical's
   [`operator-workflows`](https://github.com/canonical/operator-workflows)
   reusable workflows.
+
+## Build, test and deploy (quick start)
+
+The [`Makefile`](./Makefile) wraps the common developer commands; run
+`make help` for the full list. See [Contributing](CONTRIBUTING.md) for
+step-by-step environment setup (LXD for building, and Juju + MicroK8s for local
+deployment).
+
+```shell
+make install-build-deps  # charmcraft, rockcraft, skopeo, uv, tox
+make build               # build the charm and the rock
+make checks              # format + lint + static + unit tests
+make integration         # integration tests (usually left to CI)
+
+make deploy IMAGE=ghcr.io/your-org/arize-phoenix:22.1.0   # deploy to a registry-backed image
+make deploy-local        # build, import the rock into MicroK8s registry, and deploy
+```
+
+The sections below show the underlying commands and the full configuration
+reference.
 
 ## Continuous integration / release
 
@@ -85,7 +105,7 @@ charmcraft pack
 ## Deploy
 
 ```shell
-juju deploy ./arize-phoenix-k8s-operator.charm \
+juju deploy ./arize-phoenix-k8s.charm \
   --resource phoenix-image=ghcr.io/your-org/arize-phoenix:22.1.0
 ```
 

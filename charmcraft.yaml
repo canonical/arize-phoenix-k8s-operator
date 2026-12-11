@@ -4,7 +4,7 @@
 # This file configures Charmcraft.
 # See https://documentation.ubuntu.com/charmcraft/stable/reference/files/charmcraft-yaml-file/
 type: charm
-name: arize-phoenix-k8s-operator
+name: arize-phoenix-k8s
 title: Arize Phoenix Kubernetes Operator
 summary: Charmed operator for the Arize Phoenix AI observability platform.
 description: |

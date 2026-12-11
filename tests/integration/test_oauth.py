@@ -21,7 +21,7 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-APP_NAME = "arize-phoenix-k8s-operator"
+APP_NAME = "arize-phoenix-k8s"
 OAUTH_APP = "oauth-external-idp-integrator"
 OAUTH_CHANNEL = "latest/edge"
 PHOENIX_PORT = 6006

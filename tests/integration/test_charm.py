@@ -15,7 +15,7 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-APP_NAME = "arize-phoenix-k8s-operator"
+APP_NAME = "arize-phoenix-k8s"
 PHOENIX_PORT = 6006
 JUJU_WAIT_TIMEOUT = 1200
 

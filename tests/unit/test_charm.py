@@ -10,17 +10,9 @@ import ops
 import pytest
 from ops import testing
 
-from charm import (
-    ADMIN_PASSWORD_ENV,
-    CHECK_NAME,
-    CONTAINER_NAME,
-    DATABASE_NAME,
-    DATABASE_RELATION,
-    PEER_RELATION,
-    PEER_SECRET_ID_FIELD,
-    SERVICE_NAME,
-    ArizePhoenixK8SOperatorCharm,
-)
+from charm import CHECK_NAME, CONTAINER_NAME, SERVICE_NAME, ArizePhoenixK8SOperatorCharm
+from relations.postgresql import DATABASE_NAME, DATABASE_RELATION
+from runtime_secrets import ADMIN_PASSWORD_ENV, PEER_RELATION, PEER_SECRET_ID_FIELD
 
 PHOENIX_PORT = 6006
 
