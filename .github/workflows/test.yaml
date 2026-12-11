@@ -1,0 +1,26 @@
+# Copyright 2026 Canonical
+# See LICENSE file for licensing details.
+#
+# This workflow reuses Canonical's operator-workflows test workflow, which runs
+# lint, static analysis, unit tests and coverage (tox envs lint/static/unit/
+# coverage-report) on every pull request.
+
+name: Tests
+
+on:
+  pull_request:
+
+jobs:
+  unit-tests:
+    uses: canonical/operator-workflows/.github/workflows/test.yaml@main
+    secrets: inherit
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      # tox envs use the uv-venv-lock-runner provided by the tox-uv plugin.
+      with-uv: true
+      # OAuth interface code comes from the `charmlibs-interfaces-oauth` PyPI
+      # package (not a Charmhub charm library), so there are no charm-libs to
+      # check and the check-libraries job would only require CHARMHUB_TOKEN.
+      require-check-lib: false

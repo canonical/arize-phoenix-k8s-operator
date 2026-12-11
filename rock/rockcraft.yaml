@@ -1,0 +1,78 @@
+# Copyright 2026 Canonical
+# See LICENSE file for licensing details.
+#
+# See https://documentation.ubuntu.com/rockcraft/1/reference/extensions/fastapi-framework
+# For questions or help, visit https://matrix.to/#/#12-factor-charms:ubuntu.com
+#
+# Rock for the Arize Phoenix AI observability workload.
+#
+# Unlike most framework rocks, this rock does NOT build the application from
+# its source repository. The upstream `Arize-ai/phoenix` project publishes the
+# `arize-phoenix` wheel to PyPI, and that wheel already contains the compiled
+# web UI (src/phoenix/server/static + templates/index.html). This rock is a
+# minimal uv project that installs that published wheel with the `container`
+# and `pg` extras, so no git clone or frontend build is required.
+#
+# Build (requires the experimental extension env var on 2.x / ubuntu@26.04):
+#   ROCKCRAFT_ENABLE_EXPERIMENTAL_EXTENSIONS=1 rockcraft pack
+name: phoenix
+base: bare # as an alternative, an ubuntu base can be used
+build-base: ubuntu@26.04 # build-base is required when the base is bare
+version: '22.1.0' # upstream arize-phoenix release
+summary: Arize Phoenix - AI observability and evaluation
+description: |
+    Arize Phoenix is an open source AI observability platform for LLM
+    application experimentation, evaluation, and troubleshooting. This rock
+    packages the Phoenix web server (FastAPI), its gRPC trace collector, and
+    the embedded web UI, all installed from the published arize-phoenix wheel.
+# the platforms this rock should be built on and run on.
+platforms:
+    amd64:
+    arm64:
+
+# Phoenix is not a plain `uvicorn <module>:app` app: it is a console-style CLI
+# (`phoenix serve`). We override the service command to the actual long-running
+# subcommand, and relocate Phoenix's mutable state (SQLite DB, WASM sandbox
+# cache) to the writable /app-data directory owned by the _daemon_ runtime user.
+services:
+    fastapi:
+        override: replace
+        summary: Arize Phoenix server
+        command: /bin/python3 -m phoenix.server.main serve
+        startup: enabled
+        environment:
+            PHOENIX_HOST: '::' # dual-stack bind, matching upstream image
+            PHOENIX_WORKING_DIR: /app-data
+            PYTHONUNBUFFERED: '1'
+
+extensions:
+- fastapi-framework
+
+parts:
+    # The extension installs dependencies with the uv plugin. Because
+    # pyproject.toml declares `arize-phoenix[container,pg]==22.1.0`, `uv sync`
+    # installs the published wheel (which already contains the compiled UI).
+    # We only override the extension's build to drop its extra
+    # `uvicorn~=0.52` pin, keeping the uvicorn version the lockfile resolves.
+    fastapi-framework.dependencies:
+        override-build: |
+            set -eux
+            craftctl default
+
+    # Keep /app minimal: the workload runs from the wheel installed into the
+    # venv; only the pinned project metadata is staged into the image.
+    fastapi-framework.install-app:
+        prime:
+        - app/pyproject.toml
+        - app/uv.lock
+
+    # arize-phoenix pulls in numpy and pandas, which need the C and C++ standard
+    # libraries (libstdc++, libgomp, libgcc). Those are not part of the minimal
+    # bare-base runtime staged by the fastapi-framework extension, so stage the
+    # chisel slices here, or the workload crashes at import time.
+    system-libs:
+        plugin: nil
+        stage-packages:
+        - libstdc++6_libs
+        - libgomp1_libs
+        - libgcc-s1_libs

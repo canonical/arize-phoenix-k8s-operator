@@ -1,0 +1,41 @@
+header:
+  - license:
+      copyright-owner: Canonical
+      pattern: |
+        Copyright \d{4} Canonical
+        See LICENSE file for licensing details.
+    paths:
+      - '**'
+    paths-ignore:
+      - '.github/**'
+      - '**/.gitkeep'
+      - '**/*.cfg'
+      - '**/*.conf'
+      - '**/*.ini'
+      - '**/*.j2'
+      - '**/*.json'
+      - '**/*.md'
+      - '**/*.rule'
+      - '**/*.tmpl'
+      - '**/*.txt'
+      - '**/*.xml'
+      - '.codespellignore'
+      - '.dockerignore'
+      - '.flake8'
+      - '.jujuignore'
+      - '.gitignore'
+      - '.licenserc.yaml'
+      - '.trivyignore'
+      - '.woke.yaml'
+      - '.woke.yml'
+      - 'CODEOWNERS'
+      - 'icon.svg'
+      - 'LICENSE'
+      - 'pyproject.toml'
+      - 'trivy.yaml'
+      - 'zap_rules.tsv'
+      - 'lib/**'
+      - 'uv.lock'
+      - 'rock/uv.lock'
+      - 'rock/pyproject.toml'
+    comment: on-failure

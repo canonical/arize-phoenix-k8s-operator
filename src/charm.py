@@ -1,185 +1,298 @@
 #!/usr/bin/env python3
-# Copyright 2026 Ali Kelkawi
+# Copyright 2026 Canonical
 # See LICENSE file for licensing details.
 
-"""Charm the application."""
+"""Charm the Arize Phoenix workload."""
 
-import datetime
 import logging
-import secrets
 import time
 
 import ops
 
-# A standalone module for workload-specific logic (no charming concerns):
+# arize_phoenix is a standalone module for workload-specific logic (no charming
+# concerns); config holds the charm configuration option names and defaults.
 import arize_phoenix
+from config import CONFIG_PORT_KEY, DEFAULT_PHOENIX_PORT
+
+# The `oauth` relation serves an OpenID Connect identity provider (mirroring the
+# Charmed Superset operator's Google authn/authz). An
+# `oauth-external-idp-integrator` charm relates here and exchanges the client
+# registration, publishing the OAuth2 client credentials and the issuer.
+from relations.oauth import ClientConfigError, OAuthRelation
+
+# The `postgresql` relation consumes the `postgresql_client` interface: the charm
+# requests a database by name and rebuilds PHOENIX_SQL_DATABASE_URL from the
+# connection data the provider publishes back.
+from relations.postgresql import PostgreSQLRelation
+
+# The charm-owned deployment secret supplies the PHOENIX_SECRET signing value and
+# the generated default admin password. PEER_RELATION is the peer relation used
+# to relay that secret's ID from the leader to non-leader units.
+from runtime_secrets import PEER_RELATION, RuntimeSecrets
 
 logger = logging.getLogger(__name__)
 
-SERVICE_NAME = "some-service"  # Name of Pebble service that runs in the workload container.
-
-# This charm demonstrates the two independent roles a charm plays with Juju secrets.
-# The two secrets below are unrelated: one is observed, the other is owned.
-#  - api-token: granted by the user and referenced in a config option.
-#  - workload-password: created and rotated by this charm for its own workload.
-API_TOKEN_LABEL = "api-token"  # Any label works; matching the config option name is clearest.
-APP_SECRET_LABEL = "workload-password"
+CONTAINER_NAME = "phoenix"  # Name of the workload container, matches charmcraft.yaml.
+# The rock (rock/rockcraft.yaml) ships a Pebble layer that runs Phoenix. The
+# fastapi-framework extension names that service "fastapi".
+SERVICE_NAME = "fastapi"
+CHECK_NAME = "phoenix-ready"  # Name of the Pebble readiness check we add.
+# A layer owned by the charm (named distinctly from the rock's "runtime" layer
+# added by the fastapi-framework extension). The service uses override=replace
+# and the layer is re-applied with combine=True on every update, so the charm
+# takes ownership of the whole environment: variables belonging to a departed
+# relation (e.g. PHOENIX_SQL_DATABASE_URL) are dropped instead of being merged
+# back in. The rock's command/startup and static environment are carried over
+# from the current Pebble plan.
+RUNTIME_LAYER_NAME = "phoenix"
+# Fallback command/startup used before the rock's plan is visible (normally the
+# plan is always available when we connect to Pebble).
+DEFAULT_SERVICE_COMMAND = "/bin/python3 -m phoenix.server.main serve"
+# The workload's release version, reported as the Juju workload version. Keep in
+# sync with the ``arize-phoenix==...`` pin in rock/pyproject.toml (and the rock's
+# ``version``). The charm runs in the operator container and cannot reach the
+# workload's ``localhost`` HTTP endpoint, so the version is not fetched over HTTP.
+WORKLOAD_VERSION = "22.1.0"
 
 
 class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
-    """Charm the application."""
+    """Charm the Arize Phoenix workload."""
 
     def __init__(self, framework: ops.Framework):
         super().__init__(framework)
-        framework.observe(self.on["some_container"].pebble_ready, self._on_pebble_ready)
-        framework.observe(self.on["restart"].action, self._on_restart_action)
-        framework.observe(self.on.config_changed, self._on_config_changed)
-        framework.observe(self.on.secret_changed, self._on_secret_changed)
-        framework.observe(self.on.secret_rotate, self._on_secret_rotate)
-        framework.observe(self.on.secret_expired, self._on_secret_expired)
-        framework.observe(self.on.secret_remove, self._on_secret_remove)
-        self.container = self.unit.get_container("some-container")
+
+        self.framework.observe(self.on[CONTAINER_NAME].pebble_ready, self._on_pebble_ready)
+        self.framework.observe(self.on["restart"].action, self._on_restart_action)
+        self.framework.observe(self.on.config_changed, self._on_config_changed)
+        self.framework.observe(self.on.secret_changed, self._on_secret_changed)
+        self.framework.observe(self.on.update_status, self._on_update_status)
+        self.framework.observe(
+            self.on[PEER_RELATION].relation_changed, self._on_peer_relation_changed
+        )
+        # The PostgreSQL relation requests a database and reconciles through the
+        # same _reconcile entry point when its connection data changes.
+        self.postgresql = PostgreSQLRelation(self)
+        # The OAuth relation registers the charm as an OAuth2/OIDC client with an
+        # identity provider and reconciles through the same _reconcile entry point.
+        self.oauth = OAuthRelation(self)
+        # The charm-owned deployment secret (signing key + default admin password).
+        self.runtime_secrets = RuntimeSecrets(self)
+        self.container = self.unit.get_container(CONTAINER_NAME)
+
+    def _port(self) -> int:
+        return int(self.config.get(CONFIG_PORT_KEY) or DEFAULT_PHOENIX_PORT)
+
+    def _pebble_layer(self) -> ops.pebble.LayerDict:
+        """Return the Pebble layer that runs the Phoenix workload.
+
+        The layer fully (re)defines the `fastapi` service with ``override:
+        replace``, carrying the rock's command/startup and existing environment
+        over from the current plan, and adding the runtime environment we own.
+        It is re-applied (combine=True) on every config/relation change, so an
+        environment variable that no longer applies (e.g. the database URL for a
+        removed relation) is dropped rather than retained by a merge.
+        """
+        current = self.container.get_plan().services.get(SERVICE_NAME)
+        environment = dict(current.environment) if current else {}
+        environment["PHOENIX_PORT"] = str(self._port())
+        db_url = self.postgresql.database_url()
+        if db_url:
+            environment["PHOENIX_SQL_DATABASE_URL"] = db_url
+        elif not self.postgresql.is_related():
+            # No database relation: drop any previously configured URL. A related
+            # database whose credentials are not ready yet keeps the previous URL,
+            # so Phoenix never silently switches back to SQLite (and later back to
+            # PostgreSQL, losing the intervening writes) while the provider is
+            # merely mid-scale-down or publishing credentials.
+            environment.pop("PHOENIX_SQL_DATABASE_URL", None)
+        # Signing secret and OAuth2 identity-provider settings. Applied after the
+        # database URL so a ready relation owns these variables.
+        self.runtime_secrets.apply_environment(environment)
+        self.oauth.apply_environment(environment)
+        service: ops.pebble.ServiceDict = {
+            "override": "replace",
+            "summary": "Arize Phoenix server",
+            "command": current.command if current else DEFAULT_SERVICE_COMMAND,
+            "startup": current.startup if current else "enabled",
+            "environment": environment,
+        }
+        # override=replace redefines the whole service, so carry over the runtime
+        # metadata the rock layer supplies (the FastAPI extension runs Phoenix as
+        # `user: _daemon_` with `working-dir: /app`) or they would be dropped and
+        # Phoenix would start as root.
+        if current is not None:
+            for attr, key in (
+                ("user", "user"),
+                ("user_id", "user-id"),
+                ("group", "group"),
+                ("group_id", "group-id"),
+                ("working_dir", "working-dir"),
+                ("requires", "requires"),
+                ("after", "after"),
+                ("before", "before"),
+            ):
+                if (value := getattr(current, attr)) not in (None, ""):
+                    service[key] = value
+        return {
+            "services": {SERVICE_NAME: service},
+            "checks": {
+                CHECK_NAME: {
+                    "override": "replace",
+                    "level": "ready",
+                    "http": {
+                        "url": f"http://localhost:{self._port()}{arize_phoenix.VERSION_PATH}",
+                    },
+                }
+            },
+        }
+
+    def _reconcile_ports(self) -> None:
+        """Expose the configured Phoenix port on the Kubernetes Service.
+
+        ``set_ports`` replaces the unit's open ports, closing any previously
+        configured port (e.g. after a ``phoenix-port`` change).
+        """
+        self.unit.set_ports(self._port())
 
     def _on_pebble_ready(self, event: ops.PebbleReadyEvent):
-        """Handle pebble-ready event."""
-        self.unit.status = ops.MaintenanceStatus("starting workload")
-        # To start the workload, we'll add a Pebble layer to the workload container.
-        # The layer specifies which service to run.
-        # The charm expects the service to have a long-running command. Don't use a command that
-        # starts the workload as a daemon then exits, otherwise Pebble either reports the service
-        # as stopped (if the command exits quickly) or keeps restarting the service.
-        layer: ops.pebble.LayerDict = {
-            "services": {
-                SERVICE_NAME: {
-                    "override": "replace",
-                    "summary": "A service that runs in the workload container",
-                    "command": "sleep infinity",  # Change this!
-                    "startup": "enabled",
-                }
-            }
-        }
-        self.container.add_layer("base", layer, combine=True)
-        # If the container image is a rock, the container already has a Pebble layer.
-        # In this case, you could remove 'add_layer' or use 'add_layer' to extend the rock's layer.
-        # To learn about rocks, see https://ubuntu.com/containers/rockcraft/docs/
-        self.container.replan()  # Starts the service (because 'startup' is enabled in the layer).
-        self.wait_for_ready()
-        version = arize_phoenix.get_version()
-        if version is not None:
-            self.unit.set_workload_version(version)
-        # Create the app-managed workload secret on first start (leader only).
-        if self.unit.is_leader():
-            secret = self._ensure_app_secret()
-            # A secret's owner reads the latest revision with 'peek_content', not 'get_content'.
-            password = secret.peek_content()["password"]
-            self._configure_workload_password(password)
-        # A non-leader unit should get the secret ID from a peer relation, then use
-        # 'get_content' to read the latest revision. This charm doesn't demonstrate that; see
-        # https://canonical.com/juju/docs/ops/latest/howto/manage-secrets/
-        self.unit.status = ops.ActiveStatus()
+        """Handle pebble-ready — apply the runtime layer and start the workload."""
+        self._configure_workload(
+            "starting Phoenix workload", set_version=True, recover_on_timeout=False
+        )
+
+    def _set_workload_version(self) -> None:
+        """Report the Phoenix release version as the unit's workload version."""
+        self.unit.set_workload_version(WORKLOAD_VERSION)
 
     def _on_restart_action(self, event: ops.ActionEvent):
         """Handle the restart action."""
-        self.unit.status = ops.MaintenanceStatus("restarting workload")
+        self.unit.status = ops.MaintenanceStatus("restarting Phoenix workload")
         try:
             self.container.restart(SERVICE_NAME)
             self.wait_for_ready()
         except ops.pebble.ConnectionError:
             # Pebble isn't running yet, or the container is going away.
-            # Checking with 'can_connect' before restarting wouldn't help: the
-            # container can stop being reachable between the check and the restart.
             self.unit.status = ops.WaitingStatus("waiting for workload container")
             event.fail("cannot connect to workload container")
             return
         self.unit.status = ops.ActiveStatus()
 
     def _on_config_changed(self, event: ops.ConfigChangedEvent):
-        """Handle config-changed event — api-token might now hold a different secret's ID."""
-        self._configure_api_token()
+        """Handle config-changed — the Phoenix HTTP port may have changed.
 
-    def _on_secret_changed(self, event: ops.SecretChangedEvent):
-        """Handle secret-changed event — the api-token secret has a new revision."""
-        if event.secret.label == API_TOKEN_LABEL:
-            self._configure_api_token()
+        Set maintenance status before re-planning and only go active once the
+        workload is verified ready again, so a failed restart is not reported
+        as active.
+        """
+        self._reconcile()
 
-    def _configure_api_token(self) -> None:
-        """Read the user-provided api-token secret and configure the workload with it."""
-        api_token_id = self.config.get("api-token")
-        # A 'secret' config option is always a string, but self.config is typed as the union
-        # of every config type, so narrow it here to satisfy static type checks.
-        if not isinstance(api_token_id, str):
-            return
+    def _on_secret_changed(self, event: ops.SecretChangedEvent) -> None:
+        """Handle secret-changed — refresh settings when credentials rotate.
+
+        PostgreSQL may rotate a password in the ``secret-user`` secret without
+        triggering a relation-changed event, and the charm's own ``phoenix-secret``
+        may be rotated by an operator. Re-plan so Phoenix picks up the new values.
+        """
+        self._reconcile()
+
+    def _on_peer_relation_changed(self, event: ops.RelationChangedEvent) -> None:
+        """Handle peer-relation-changed — the leader may have published the secret ID.
+
+        A non-leader that started before the leader created the deployment secret
+        waits for it; once the leader writes the secret ID into the peer databag
+        (or the secret is otherwise granted), this event re-reconciles the unit.
+        """
+        self._reconcile()
+
+    def _on_update_status(self, event: ops.UpdateStatusEvent) -> None:
+        """Handle update-status — recover a unit stuck blocked or waiting.
+
+        If a reconfiguration times out (e.g. Phoenix is still running database
+        migrations past the readiness window), the unit is left blocked. A
+        non-leader that starts before the deployment secret exists is left
+        waiting. Once the workload has come up or the secret is available, an
+        update-status re-reconciles and returns the unit to active without
+        waiting for an unrelated event. Only an inactive unit is re-reconciled:
+        a healthy unit needs no replanning here.
+        """
+        if self.container.can_connect() and isinstance(
+            self.unit.status, (ops.BlockedStatus, ops.WaitingStatus)
+        ):
+            self._reconcile()
+
+    def _publish_oauth_client_config(self) -> bool:
+        """Publish the OAuth client registration; block on an invalid one.
+
+        Returns:
+            True when the registration published (or had nothing to publish),
+            False when the client configuration was rejected and the unit was
+            left blocked.
+        """
         try:
-            # Attaching a label lets the secret-changed handler recognise this secret.
-            secret = self.model.get_secret(id=api_token_id, label=API_TOKEN_LABEL)
-            # 'refresh' tells Juju to start tracking the latest revision.
-            content = secret.get_content(refresh=True)
-        except ops.SecretNotFoundError:
-            self.unit.status = ops.BlockedStatus("api-token secret not found or not granted")
+            self.oauth.publish_client_config()
+        except ClientConfigError as exc:
+            logger.error("Invalid OAuth client configuration: %s", exc)
+            self.unit.status = ops.BlockedStatus("invalid OAuth client configuration")
+            return False
+        return True
+
+    def _configure_workload(
+        self,
+        maintenance_message: str,
+        *,
+        set_version: bool = False,
+        recover_on_timeout: bool = True,
+    ) -> None:
+        """Re-plan the Pebble layer and wait for the workload to become ready.
+
+        Publishes the OAuth client registration, resolves any blocking or waiting
+        condition, then applies the runtime layer and waits for readiness. On a
+        readiness timeout the unit is left blocked (so a later update-status can
+        recover it) unless ``recover_on_timeout`` is False, in which case the
+        timeout propagates — used by pebble-ready, where a hook error is retried
+        by Juju.
+        """
+        self.unit.status = ops.MaintenanceStatus(maintenance_message)
+        self._reconcile_ports()
+        if not self._publish_oauth_client_config():
             return
-        if "token" not in content:
-            self.unit.status = ops.BlockedStatus("api-token secret has no 'token' key")
+        if reason := self.oauth.blocked_reason():
+            self.unit.status = ops.BlockedStatus(reason)
             return
-        token = content["token"]
-        # Reconfiguring the workload can be slow, so tell the user what's happening.
-        self.unit.status = ops.MaintenanceStatus("reconfiguring workload")
-        logger.info("api-token resolved (%d chars); reconfiguring workload", len(token))
-        # Use 'token' to configure your workload, for example:
-        # arize_phoenix.configure(api_token=token)
+        if reason := self.runtime_secrets.wait_reason():
+            self.unit.status = ops.WaitingStatus(reason)
+            return
+        self.container.add_layer(RUNTIME_LAYER_NAME, self._pebble_layer(), combine=True)
+        self.container.replan()  # Starts the service (startup is enabled in the rock layer).
+        try:
+            self.wait_for_ready()
+        except RuntimeError:
+            if not recover_on_timeout:
+                raise
+            self.unit.status = ops.BlockedStatus(
+                "Phoenix workload failed to become ready after reconfiguration"
+            )
+            return
+        if set_version:
+            self._set_workload_version()
         self.unit.status = ops.ActiveStatus()
 
-    def _ensure_app_secret(self) -> ops.Secret:
-        """Get or create the app-managed workload password (idempotent, leader only)."""
-        try:
-            return self.model.get_secret(label=APP_SECRET_LABEL)
-        except ops.SecretNotFoundError:
-            return self.app.add_secret(
-                {"password": secrets.token_hex(32)},
-                label=APP_SECRET_LABEL,
-                rotate=ops.SecretRotate.MONTHLY,
-                expire=datetime.timedelta(days=90),
-            )
+    def _reconcile(self) -> None:
+        """Re-plan the Pebble layer after config/relation/secret changes.
 
-    def _configure_workload_password(self, password: str) -> None:
-        """Tell the workload which password it should accept."""
-        # Use 'password' to configure your workload, for example:
-        # arize_phoenix.configure(workload_password=password)
-        # If this 'configure' call is slow, set maintenance status before the call.
-        logger.info("workload password configured (%d chars)", len(password))
-
-    def _on_secret_rotate(self, event: ops.SecretRotateEvent):
-        """Handle secret-rotate event — the rotation policy says it's time for a new password."""
-        if event.secret.label == APP_SECRET_LABEL:
-            self._set_new_password(event.secret)
-
-    def _on_secret_expired(self, event: ops.SecretExpiredEvent):
-        """Handle secret-expired event — the current password must not be used any more."""
-        if event.secret.label == APP_SECRET_LABEL:
-            self._set_new_password(event.secret)
-
-    def _set_new_password(self, secret: ops.Secret) -> None:
-        """Add a new revision of the app-managed workload password."""
-        password = secrets.token_hex(32)
-        # Don't remove the old revision here: other units might still be using it.
-        # Juju emits secret-remove once no unit is tracking it any more.
-        secret.set_content({"password": password})
-        self._configure_workload_password(password)
-
-    def _on_secret_remove(self, event: ops.SecretRemoveEvent):
-        """Handle secret-remove event — no unit is using this revision any more."""
-        # Without this, every rotation leaves another revision behind.
-        if event.secret.label == APP_SECRET_LABEL:
-            event.remove_revision()
+        Puts the unit in maintenance while the workload restarts and only
+        returns to active once the readiness check passes again.
+        """
+        if not self.container.can_connect():
+            return
+        self._configure_workload("reconfiguring Phoenix workload")
 
     def is_ready(self) -> bool:
         """Check whether the workload is ready to use."""
-        # We'll first check whether all Pebble services are running.
         for name, service_info in self.container.get_services().items():
             if not service_info.is_running():
                 logger.info("the workload is not ready (service '%s' is not running)", name)
                 return False
-        # The Pebble services are running, but the workload might not be ready to use.
-        # So we'll check whether all Pebble 'ready' checks are passing.
         checks = self.container.get_checks(level=ops.pebble.CheckLevel.READY)
         for check_info in checks.values():
             if check_info.status != ops.pebble.CheckStatus.UP:
@@ -188,14 +301,13 @@ class ArizePhoenixK8SOperatorCharm(ops.CharmBase):
 
     def wait_for_ready(self) -> None:
         """Wait for the workload to be ready to use."""
-        for _ in range(3):
+        # Phoenix runs DB migrations on startup; give it a generous window.
+        for _ in range(60):
             if self.is_ready():
                 return
             time.sleep(1)
         logger.error("the workload was not ready within the expected time")
         raise RuntimeError("workload is not ready")
-        # The runtime error is for you (the charm author) to see, not for the user of the charm.
-        # Make sure that this function waits long enough for the workload to be ready.
 
 
 if __name__ == "__main__":  # pragma: nocover

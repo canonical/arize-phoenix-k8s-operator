@@ -1,0 +1,48 @@
+# Copyright 2026 Canonical
+# See LICENSE file for licensing details.
+#
+# This workflow reuses Canonical's operator-workflows integration test workflow:
+# it builds the rock (rock/) and the charm, uploads the rock image (to GHCR for
+# pull requests from this repository, or as an action artifact for forks), and
+# runs the tox "integration" target against a Canonical Kubernetes cluster with
+# the built charm and image.
+#
+# The cluster runs Canonical Kubernetes (the `k8s` snap) rather than microk8s:
+# Juju 3.x is a strictly confined snap that can only bootstrap a controller into
+# strictly confined microk8s, which actions-operator does not provision with the
+# default setup. Canonical Kubernetes is bootstrapped via its kubeconfig, so it
+# works with the Juju 3.6 channel the charm requires.
+
+name: Integration tests
+
+on:
+  pull_request:
+  # No `push` trigger here: the publish workflow (publish_charm.yaml), which runs
+  # on push to `main`, locates the matching integration run by git tree id, i.e.
+  # the completed run for the merged pull request. Running integration again on
+  # `main` would race the publish workflow and produce duplicate builds.
+  schedule:
+    - cron: "0 15 * * SAT"
+
+jobs:
+  integration-test:
+    uses: canonical/operator-workflows/.github/workflows/integration_test.yaml@main
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    secrets: inherit
+    with:
+      working-directory: .
+      # Provision Canonical Kubernetes (k8s snap) and bootstrap the controller
+      # into it instead of microk8s.
+      provider: k8s
+      use-canonical-k8s: true
+      channel: 1.35-classic/stable
+      # The charm requires Juju >= 3.6 (see charmcraft.yaml), but the reusable
+      # workflow defaults to 2.9/stable. Pin a compatible Juju channel.
+      juju-channel: 3.6/stable
+      # Leave `upload-image` unset so the reusable workflow keeps its fork-aware
+      # default: 'artifact' for fork pull requests (whose GITHUB_TOKEN cannot
+      # write packages to this repository's GHCR) and 'registry' otherwise.
+      with-uv: true

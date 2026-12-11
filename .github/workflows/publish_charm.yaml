@@ -1,0 +1,50 @@
+# Copyright 2026 Canonical
+# See LICENSE file for licensing details.
+#
+# This workflow reuses Canonical's operator-workflows publish workflow. It runs
+# on every push to `main` rather than on a `workflow_run` completion, mirroring
+# the Charmed Superset and Trino operators.
+#
+# A `push` event carries `github.event.before`/`github.event.after`, so the
+# reusable workflow's ordinary change detection works directly — no
+# `force-publish` is needed (that input is only for events such as
+# `workflow_run` that lack those fields, and forcing it bypasses change
+# detection). Because only this repository can push to its own `main` branch,
+# the run is inherently trusted and its artifacts come from the matching
+# integration run (the reusable workflow locates it by git tree id, so the
+# pull request's integration run must match the merge commit — squash/rebase
+# merges do; keep that in mind if you change the repository's merge strategy).
+#
+# The resource-mapping input maps the rock image name ("phoenix") to the charm
+# OCI resource name ("phoenix-image"). Requires a CHARMHUB_TOKEN secret.
+
+name: Publish to edge
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      # Integration tests skip the build when only these files change (the
+      # operator-workflows defaults), so there would be no artifacts to publish.
+      # Keep in sync with integration_test.yaml.
+      - "**.md"
+      - "**.rst"
+      - "**.custom_wordlist.txt"
+      - LICENSE
+
+jobs:
+  publish-to-edge:
+    name: Publish the built charm and image to Charmhub
+    uses: canonical/operator-workflows/.github/workflows/publish_charm.yaml@main
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    secrets: inherit
+    with:
+      channel: latest/edge
+      resource-mapping: '{"phoenix": "phoenix-image"}'
+      # The OAuth interface comes from a PyPI package, not a Charmhub charm
+      # library, so there are no libraries to release.
+      publish-libs: false

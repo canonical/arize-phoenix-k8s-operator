@@ -1,23 +1,27 @@
+# Copyright 2026 Canonical
+# See LICENSE file for licensing details.
+#
 # This file configures Charmcraft.
 # See https://documentation.ubuntu.com/charmcraft/stable/reference/files/charmcraft-yaml-file/
 type: charm
-name: arize-phoenix-k8s-operator
-title: Charm Template
-summary: A very short one-line summary of the charm.
+name: arize-phoenix-k8s
+title: Arize Phoenix Kubernetes Operator
+summary: Charmed operator for the Arize Phoenix AI observability platform.
 description: |
-  A single sentence that says what the charm is, concisely and memorably.
+  This charm deploys and operates Arize Phoenix, an open source AI
+  observability platform for LLM application experimentation, evaluation, and
+  troubleshooting. It uses the OCI image built from `rock/rockcraft.yaml`.
 
-  A paragraph of one to three short sentences, that describe what the charm does.
-
-  A third paragraph that explains what need the charm meets.
-
-  Finally, a paragraph that describes whom the charm is useful for.
+  The charm manages the Phoenix workload container, exposes the web UI and API
+  on the Phoenix HTTP port (default 6006), and can be related to PostgreSQL for
+  persistent trace storage.
 
 # Documentation:
 # https://documentation.ubuntu.com/charmcraft/stable/howto/build-guides/select-platforms/
 base: ubuntu@24.04
 platforms:
   amd64:
+  arm64:
 
 assumes:
   - juju >= 3.6
@@ -39,26 +43,77 @@ parts:
 # https://documentation.ubuntu.com/juju/3.6/reference/configuration/#application-configuration
 config:
   options:
-    # An example config option to customise the log level of the workload
-    log-level:
+    phoenix-port:
       description: |
-        Configures the log level of the workload.
+        TCP port on which the Phoenix web UI and API are served.
+      default: 6006
+      type: int
 
-        Acceptable values are: "info", "debug", "warning", "error" and "critical"
-      default: "info"
-      type: string
-    # A config option that points to a user-provided secret containing an API token.
-    # See https://canonical.com/juju/docs/juju-cli/3.6/howto/manage-secrets/
-    api-token:
+    phoenix-secret:
       description: |
-        URI of a Juju user secret containing the API token for the workload.
-        The secret must have a 'token' key.
-
-        Create the secret: juju add-secret my-api-token token=<value>
-                           (returns a URI)
-        Grant access:      juju grant-secret <uri> arize-phoenix-k8s-operator
-        Set this option:   juju config arize-phoenix-k8s-operator api-token=<uri>
+        A Juju secret holding the long string (ideally >= 32 characters) that
+        Phoenix uses to sign JWTs and API keys for the deployment. Reference a
+        Juju secret by ID, e.g.
+        `juju config arize-phoenix-k8s phoenix-secret=secret:<id>`; the secret
+        content should hold the key under a single entry. Using a secret-typed
+        option keeps the signing key out of plain `juju config` output, so model
+        users who cannot read Juju secrets cannot read it. If unset, the charm
+        generates a key and keeps it in its own Juju secret. Changing this value
+        invalidates all previously issued tokens and API keys.
       type: secret
+
+    phoenix-public-url:
+      description: |
+        The external URL (origin) at which Phoenix is reachable, e.g.
+        https://phoenix.example.com. Required when an `oauth` relation is active:
+        the charm derives the OAuth2 redirect URI and CSRF trusted origin from it.
+        Use an HTTPS URL served by ingress.
+      type: string
+
+    oauth2-idp-display-name:
+      description: |
+        Display name for the OpenID Connect identity provider shown on the
+        Phoenix login page.
+      default: Single Sign-On
+      type: string
+
+    oauth2-allow-signup:
+      description: |
+        Whether new users may self-register by signing in through the OAuth2
+        provider for the first time. When false (default), only users already
+        provisioned as Phoenix accounts can sign in. Restrict who can sign up to
+        your organization (e.g. @canonical.com) at the identity provider.
+      default: false
+      type: boolean
+
+    oauth2-auto-login:
+      description: |
+        Automatically redirect to the identity provider login page, skipping the
+        Phoenix login screen (single sign-on).
+      default: true
+      type: boolean
+
+    oauth2-allowed-groups:
+      description: |
+        Optional comma-separated list of identity-provider groups permitted to
+        sign in. Requires the provider to surface a `groups` claim, and enables
+        group-based access control. Both this and the group claim are required
+        for access control to take effect.
+      type: string
+
+    oauth2-role-attribute-path:
+      description: |
+        Optional JMESPath expression that extracts a role claim from the identity
+        provider (e.g. `role`). Used with oauth2-role-mapping to assign Phoenix
+        roles automatically.
+      type: string
+
+    oauth2-role-mapping:
+      description: |
+        Optional mapping of identity-provider roles to Phoenix roles, e.g.
+        `Owner:ADMIN,Developer:MEMBER,Guest:VIEWER`. Phoenix roles are
+        ADMIN, MEMBER, and VIEWER.
+      type: string
 
 # (Optional) Actions that an operator can run against a unit.
 # More information on this section at:
@@ -76,20 +131,47 @@ actions:
 # Your workload's containers.
 # https://documentation.ubuntu.com/charmcraft/stable/reference/files/charmcraft-yaml-file/#containers
 containers:
-  some-container:
-    resource: some-container-image
+  phoenix:
+    resource: phoenix-image
+    # Run the workload container (Pebble) as the rock's `_daemon_` user (see
+    # `run-user` in rock/rockcraft.yaml). With a non-root uid/gid, Juju sets the
+    # pod's security context (fsGroup) so the mounted phoenix-data volume is
+    # writable by that user, removing the need for any ownership handling in the
+    # charm code.
+    uid: 584792
+    gid: 584792
+    mounts:
+      - storage: phoenix-data
+        location: /app-data
 
 # This field populates the Resources tab on Charmhub.
 # https://documentation.ubuntu.com/charmcraft/stable/reference/files/charmcraft-yaml-file/#resources
 resources:
-  # An OCI image resource for each container listed above.
-  # You may remove this if your charm will run without a workload sidecar container.
-  some-container-image:
+  # The OCI image built from rock/rockcraft.yaml. The publish workflow
+  # (canonical/operator-workflows) builds the rock, pushes it to GHCR and
+  # uploads it here as the charm's OCI resource, so the charm runs the image
+  # released in this repository. No `upstream-source` is set on purpose: the
+  # publish action only uploads OCI resources that do not declare one.
+  phoenix-image:
     type: oci-image
-    description: OCI image for the 'some-container' container
-    # The upstream-source field is ignored by Charmcraft and Juju, but it can be
-    # useful to developers in identifying the source of the OCI image. It is also
-    # used by the 'canonical/charming-actions' GitHub action for automated releases.
-    # The test_deploy function in tests/integration/test_charm.py reads upstream-source
-    # to determine which OCI image to use when running the charm's integration tests.
-    upstream-source: docker.io/library/ubuntu:26.04  # Change this to your OCI image.
+    description: OCI image for the Phoenix workload container.
+
+storage:
+  phoenix-data:
+    type: filesystem
+    description: Phoenix working directory (SQLite traces, WASM sandbox cache).
+
+# (Optional) Relations your charm requires.
+requires:
+  postgresql:
+    interface: postgresql_client
+  oauth:
+    interface: oauth
+    limit: 1
+
+# (Optional) Peer relation used to coordinate units — the leader records the ID
+# of the charm-owned deployment secret here so a non-leader that starts first can
+# read the shared signing/encryption key without waiting for an update-status cycle.
+peers:
+  peer:
+    interface: phoenix-peer
